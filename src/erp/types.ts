@@ -3,6 +3,7 @@ export type RouteId =
   | 'production'
   | 'finished_goods'
   | 'raw_materials'
+  | 'consumable_inventory'
   | 'cost_per_unit'
   | 'audit'
   | 'sales'
@@ -12,11 +13,14 @@ export type RouteId =
   | 'cash_banks'
   | 'customers_ledger'
   | 'vendors_ledger'
+  | 'materials_ledger'
   | 'receipts'
   | 'payments'
   | 'reports'
   | 'configurations'
-  | 'sheets_backup';
+  | 'sheets_backup'
+  | 'updates'
+  | 'adjustments';
 
 export type ConfigSubTab =
   | 'materials'
@@ -255,6 +259,42 @@ export interface ProductionBatch {
   notes: string;
 }
 
+export type ConsumableAllocationBasis = 'Finished Weight (kg)' | 'Raw Melted Weight (kg)';
+
+export interface ConsumableBatchAllocationShare {
+  batchId: string;
+  date: string;
+  itemCode: string;
+  itemName: string;
+  qtyProduced: number;
+  basisWeightKg: number;
+  sharePct: number;
+  allocatedQty: number;
+  allocatedCost: number;
+}
+
+export interface ConsumableAllocationRecord {
+  id: string;
+  entryDate: string;
+  periodFrom: string;
+  periodTo: string;
+  poolId: string;
+  poolName: string;
+  materialId?: string;
+  unit: string;
+  qtyConsumed: number;
+  unitRate: number;
+  totalCost: number;
+  standardIdFilter: string;
+  allocationBasis: ConsumableAllocationBasis;
+  totalBasisWeightKg: number;
+  actualRatePerKg: number;
+  stdTargetPerKg?: number;
+  efficiencyVariancePct?: number;
+  batchAllocations: ConsumableBatchAllocationShare[];
+  notes: string;
+}
+
 export interface UnitCostEntry {
   id: string;
   itemCode: string;
@@ -477,6 +517,32 @@ export interface PaymentRecord {
   notes: string;
 }
 
+export type AdjustmentEntryKind =
+  | 'Raw Material Adjustment'
+  | 'Finished Goods Adjustment'
+  | 'Customer Balance Adjustment'
+  | 'Vendor Balance Adjustment'
+  | 'Employee Loan Adjustment'
+  | 'Cash / Bank Adjustment'
+  | 'Entry Deletion';
+
+export interface AdjustmentRecord {
+  id: string;
+  date: string;
+  timestamp: string;
+  entryKind: AdjustmentEntryKind;
+  targetModule: string;
+  targetRef: string;
+  targetLabel: string;
+  direction: 'Increase (+)' | 'Decrease (-)' | 'Deleted / Reversed';
+  qtyDelta: number;
+  unit: string;
+  amountDelta: number;
+  reason: string;
+  snapshotSummary: string;
+  postedBy: string;
+}
+
 export interface ERPState {
   isBlankInitialized: boolean;
   materials: MaterialMaster[];
@@ -491,6 +557,7 @@ export interface ERPState {
   rawMaterials: RawMaterialPool[];
   finishedGoods: FinishedGoodStock[];
   productions: ProductionBatch[];
+  consumableAllocations: ConsumableAllocationRecord[];
   unitCosts: UnitCostEntry[];
   purchases: PurchaseRecord[];
   sales: SaleRecord[];
@@ -504,6 +571,7 @@ export interface ERPState {
   payrolls: PayrollRecord[];
   receipts: ReceiptRecord[];
   payments: PaymentRecord[];
+  adjustments: AdjustmentRecord[];
 }
 
 export type ToastType = 'success' | 'error' | 'warning' | 'info';

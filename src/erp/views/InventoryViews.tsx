@@ -1,5 +1,18 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronUp, Flag, Gauge, Pencil, Plus, ShieldAlert, Sliders, Trash2, X } from 'lucide-react';
+import {
+  BookOpen,
+  ChevronDown,
+  ChevronUp,
+  Flag,
+  Gauge,
+  Pencil,
+  Plus,
+  PlusCircle,
+  ShieldAlert,
+  Sliders,
+  Trash2,
+  X
+} from 'lucide-react';
 import { EmptySetupBanner, ExportButtons, FilterBar, LiveConsumablesPanel, NumericInput } from '../components/SharedUI';
 import { postPhysicalReconciliation, resolveSaleAudit, updateReconciliationEntry } from '../actions';
 import {
@@ -14,7 +27,7 @@ import {
   getStockPoolCatalogOptions,
   isConsumablePool
 } from '../engine';
-import type { ConfigSubTab, ERPState, RouteId, ToastType } from '../types';
+import type { ConfigSubTab, ERPState, OwnershipType, RouteId, ToastType } from '../types';
 import {
   computePrevMonthSameDay,
   downloadSpreadsheet,
@@ -29,6 +42,8 @@ interface CommonViewProps {
   state: ERPState;
   updateState: (updater: (prev: ERPState) => ERPState) => void;
   onNavigate: (route: RouteId, subTab?: ConfigSubTab) => void;
+  onOpenMaterialLedger?: (poolId: string) => void;
+  onOpenConsumableAllocation?: (poolId: string) => void;
   showToast: (msg: string, type?: ToastType) => void;
   onConfirmAction?: (opts: { title: string; message: string; okLabel?: string; onConfirm: () => void }) => void;
 }
@@ -488,42 +503,49 @@ export const FinishedGoodsView: React.FC<CommonViewProps> = ({
 // ---------------------------------------------------------------------------
 // RAW MATERIALS VIEW
 // ---------------------------------------------------------------------------
-export const RawMaterialsView: React.FC<CommonViewProps> = ({ state, updateState, onNavigate, showToast, onConfirmAction }) => {
+export interface RawMaterialsViewProps extends CommonViewProps {
+  mode?: 'raw' | 'consumables' | 'all';
+}
+
+export const RawMaterialsView: React.FC<RawMaterialsViewProps> = ({
+  state,
+  updateState,
+  onNavigate,
+  onOpenMaterialLedger,
+  onOpenConsumableAllocation,
+  showToast,
+  onConfirmAction,
+  mode = 'all'
+}) => {
+  const showRaw = mode !== 'consumables';
+  const showConsumables = mode !== 'raw';
   const [ownershipFilter, setOwnershipFilter] = useState<'All' | 'Own Material' | 'Party Material'>('All');
   const [rawFilters, setRawFilters] = useState<Record<string, string>>({ unit: 'All', search: '' });
   const [consFilters, setConsFilters] = useState<Record<string, string>>({ unit: 'All', search: '' });
 
-  // Base Raw Material Stock Pool creation state
+  // + New / Edit Material modal state & form
   const todayStr = new Date().toISOString().slice(0, 10);
-  const [rawOpeningDate, setRawOpeningDate] = useState(todayStr);
-  const [rawCatalogKey, setRawCatalogKey] = useState('');
-  const [rawName, setRawName] = useState('');
-  const [rawStandardId, setRawStandardId] = useState('');
-  const [rawMaterialId, setRawMaterialId] = useState('');
-  const [rawOwnershipType, setRawOwnershipType] = useState<'Own Material' | 'Party Material'>('Own Material');
-  const [rawPartyName, setRawPartyName] = useState('Internal');
-  const [rawQty, setRawQty] = useState(0);
-  const [rawUnit, setRawUnit] = useState<'KG' | 'Pcs'>('KG');
-  const [rawAvgRate, setRawAvgRate] = useState(0);
+  const [showNewMaterialModal, setShowNewMaterialModal] = useState(false);
+  const [editingPoolId, setEditingPoolId] = useState<string | null>(null);
+  const [newMatName, setNewMatName] = useState('');
+  const [newMatOwnership, setNewMatOwnership] = useState<OwnershipType>('Own Material');
+  const [newMatParty, setNewMatParty] = useState('Internal');
+  const [newMatQty, setNewMatQty] = useState<number>(0);
+  const [newMatUnit, setNewMatUnit] = useState<'KG' | 'Pcs'>('KG');
+  const [newMatOpeningDate, setNewMatOpeningDate] = useState(todayStr);
+  const [newMatAvgRate, setNewMatAvgRate] = useState<number>(0);
+  const [newMatWastage, setNewMatWastage] = useState<number>(6.0);
 
-  // Process Consumable & Tooling Stock Pool creation state
-  const [consOpeningDate, setConsOpeningDate] = useState(todayStr);
+  // Process Consumables Form State
   const [consCatalogKey, setConsCatalogKey] = useState('');
   const [consName, setConsName] = useState('');
-  const [consStandardId, setConsStandardId] = useState('');
   const [consMaterialId, setConsMaterialId] = useState('');
-  const [consQty, setConsQty] = useState(0);
+  const [consQty, setConsQty] = useState<number>(0);
   const [consUnit, setConsUnit] = useState<'Ltr' | 'KG' | 'Pcs'>('Ltr');
-  const [consAvgRate, setConsAvgRate] = useState(0);
+  const [consOpeningDate, setConsOpeningDate] = useState(todayStr);
+  const [consAvgRate, setConsAvgRate] = useState<number>(0);
 
   const stockPoolCatalog = useMemo(() => getStockPoolCatalogOptions(state), [state]);
-  const rawMaterialCatalog = useMemo(
-    () =>
-      stockPoolCatalog.filter(
-        o => o.group === 'Base Materials' || (o.group === 'Existing Pools' && o.category !== 'Consumables')
-      ),
-    [stockPoolCatalog]
-  );
   const consumableCatalog = useMemo(
     () =>
       stockPoolCatalog.filter(
@@ -532,75 +554,364 @@ export const RawMaterialsView: React.FC<CommonViewProps> = ({ state, updateState
     [stockPoolCatalog]
   );
 
-  const handleRawOwnerChange = (nextOwn: 'Own Material' | 'Party Material') => {
-    setRawOwnershipType(nextOwn);
-    if (nextOwn === 'Party Material') {
-      if (state.customers.length > 0) setRawPartyName(state.customers[0].name);
-      setRawAvgRate(0);
-    } else {
-      setRawPartyName('Internal');
+  const baseMaterialMasters = useMemo(
+    () => (state.materials || []).filter(m => (m.kind || 'Raw Material') === 'Raw Material'),
+    [state.materials]
+  );
+
+  const handleOpenNewMaterialModal = () => {
+    setEditingPoolId(null);
+    setNewMatName('');
+    setNewMatOwnership('Own Material');
+    setNewMatParty('Internal');
+    setNewMatQty(0);
+    setNewMatUnit('KG');
+    setNewMatOpeningDate(new Date().toISOString().slice(0, 10));
+    setNewMatAvgRate(0);
+    setNewMatWastage(6.0);
+    setShowNewMaterialModal(true);
+  };
+
+  const handleOpenEditProperties = (rm: ERPState['rawMaterials'][number]) => {
+    setEditingPoolId(rm.id);
+    setNewMatName(rm.name);
+    setNewMatOwnership(rm.ownershipType);
+    setNewMatParty(rm.partyName || (rm.ownershipType === 'Party Material' ? (state.customers[0]?.name || '') : 'Internal'));
+    setNewMatQty(Number(rm.qty) || 0);
+    setNewMatUnit((rm.unit === 'Pcs' ? 'Pcs' : 'KG') as 'KG' | 'Pcs');
+    setNewMatOpeningDate(rm.openingDate || new Date().toISOString().slice(0, 10));
+    setNewMatAvgRate(Number(rm.avgRate) || 0);
+
+    const linkedStd = rm.standardId
+      ? (state.standards || []).find(s => s.id === rm.standardId)
+      : (state.standards || []).find(s => s.material.toLowerCase() === rm.name.toLowerCase());
+    setNewMatWastage(linkedStd ? Number(linkedStd.wastagePct) : 6.0);
+
+    setShowNewMaterialModal(true);
+  };
+
+  const handleCloseMaterialModal = () => {
+    setShowNewMaterialModal(false);
+    setEditingPoolId(null);
+  };
+
+  const handleNewMatNameChange = (nameVal: string) => {
+    setNewMatName(nameVal);
+    if (!editingPoolId) {
+      const matchedMat = baseMaterialMasters.find(
+        m => m.name.toLowerCase() === nameVal.trim().toLowerCase()
+      );
+      if (matchedMat) {
+        if (matchedMat.unit === 'KG' || matchedMat.unit === 'Pcs') {
+          setNewMatUnit(matchedMat.unit);
+        }
+        const matchedStd = (state.standards || []).find(
+          s => (s.materialId && s.materialId === matchedMat.id) || s.material.toLowerCase() === matchedMat.name.toLowerCase()
+        );
+        if (matchedStd && Number(matchedStd.wastagePct) >= 0) {
+          setNewMatWastage(Number(matchedStd.wastagePct));
+        }
+      }
     }
   };
 
-  const handleAddRawPool = (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = rawName.trim();
-    const resolvedParty = rawOwnershipType === 'Party Material' ? rawPartyName : 'Internal';
-    const resolvedRate = rawOwnershipType === 'Own Material' ? Number(rawAvgRate) || 0 : 0;
+  const handleNewMatOwnerChange = (nextOwn: OwnershipType) => {
+    setNewMatOwnership(nextOwn);
+    if (nextOwn === 'Party Material') {
+      if (state.customers.length > 0) {
+        setNewMatParty(state.customers[0].name);
+      } else {
+        setNewMatParty('');
+      }
+      setNewMatAvgRate(0);
+    } else {
+      setNewMatParty('Internal');
+    }
+  };
 
+  const handleCreateNewMaterial = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = newMatName.trim();
     if (!trimmed) {
-      showToast('Raw Material Pool Name is required.', 'error');
+      showToast('Material Name is required.', 'error');
       return;
     }
-    if (rawQty < 0 || resolvedRate < 0) {
+    const resolvedParty = newMatOwnership === 'Party Material' ? (newMatParty.trim() || 'Party Customer') : 'Internal';
+    const resolvedRate = newMatOwnership === 'Own Material' ? Number(newMatAvgRate) || 0 : 0;
+    const resolvedQty = Number(newMatQty) || 0;
+    const resolvedWastage = Math.max(0, Math.min(99, Number(newMatWastage) || 0));
+
+    if (resolvedQty < 0 || resolvedRate < 0) {
       showToast('Opening stock quantity and rate cannot be negative.', 'error');
       return;
     }
-    if (rawOwnershipType === 'Party Material' && (!resolvedParty || resolvedParty === 'Internal')) {
-      showToast('Please add and select a Customer / Party first for Party Material.', 'warning');
+    if (newMatOwnership === 'Party Material' && (!resolvedParty || resolvedParty === 'Internal')) {
+      showToast('Please select or specify a Customer / Party owner for Party Material.', 'warning');
       return;
     }
 
-    const rmStd = rawStandardId ? getStandardById(state, rawStandardId) : null;
-    let addedId = '';
+    if (editingPoolId) {
+      updateState(prev => {
+        const next = structuredClone(prev);
+        const pool = next.rawMaterials.find(r => r.id === editingPoolId);
+        if (!pool) return next;
+
+        const oldName = pool.name;
+        pool.name = trimmed;
+        pool.ownershipType = newMatOwnership;
+        pool.partyName = resolvedParty;
+        pool.qty = resolvedQty;
+        pool.unit = newMatUnit;
+        pool.avgRate = resolvedRate;
+        pool.openingDate = newMatOpeningDate || undefined;
+
+        // 1. Update or resolve MaterialMaster
+        let mat = pool.materialId ? next.materials.find(m => m.id === pool.materialId) : null;
+        if (!mat) {
+          mat = next.materials.find(
+            m => (m.kind || 'Raw Material') === 'Raw Material' &&
+                 (m.name.toLowerCase() === oldName.toLowerCase() || m.name.toLowerCase() === trimmed.toLowerCase())
+          );
+        }
+        if (mat) {
+          mat.name = trimmed;
+          mat.unit = newMatUnit;
+        } else {
+          const newMatId = nextId('MAT', next.materials);
+          mat = { id: newMatId, name: trimmed, kind: 'Raw Material', unit: newMatUnit };
+          next.materials.push(mat);
+        }
+        pool.materialId = mat.id;
+
+        // 2. Update or resolve MaterialStandard
+        let std = pool.standardId ? next.standards.find(s => s.id === pool.standardId) : null;
+        if (!std && mat) {
+          std = next.standards.find(s => s.materialId === mat.id);
+        }
+        if (!std) {
+          std = next.standards.find(
+            s => s.material.toLowerCase() === oldName.toLowerCase() || s.material.toLowerCase() === trimmed.toLowerCase()
+          );
+        }
+        if (std) {
+          std.material = trimmed;
+          std.materialId = mat.id;
+          std.wastagePct = resolvedWastage;
+          pool.standardId = std.id;
+        } else {
+          const newStdId = nextId('STD', next.standards);
+          std = {
+            id: newStdId,
+            materialId: mat.id,
+            material: trimmed,
+            processType: 'Melting & Die-Casting',
+            isDefault: next.standards.length === 0,
+            batchBasisKg: 1000,
+            wastagePct: resolvedWastage,
+            furnaceOilLtr: 0,
+            lubeOilLtr: 0,
+            crucibleLifeKg: 0,
+            linkedConsumables: [],
+            notes: 'Standard created via Raw Material edit'
+          };
+          next.standards.push(std);
+          pool.standardId = std.id;
+        }
+
+        // 3. Record history entry
+        const nowDate = new Date().toISOString().slice(0, 10);
+        const nowTs = new Date().toISOString().slice(0, 16).replace('T', ' ');
+        next.materialHistory.unshift({
+          id: nextId('MH', next.materialHistory),
+          date: nowDate,
+          timestamp: nowTs,
+          materialId: mat.id,
+          materialName: trimmed,
+          eventType: 'Material Properties Updated',
+          standardId: std.id,
+          details: `Updated pool ${editingPoolId} (${resolvedQty} ${newMatUnit}, ${newMatOwnership}${newMatOwnership === 'Party Material' ? ` - ${resolvedParty}` : ''}, Rate: Rs. ${resolvedRate}, Wastage: ${resolvedWastage}%)`
+        });
+
+        return next;
+      });
+
+      setShowNewMaterialModal(false);
+      setEditingPoolId(null);
+      showToast(`Updated properties for ${trimmed} (${editingPoolId}).`, 'success');
+      return;
+    }
+
+    let addedPoolId = '';
     updateState(prev => {
       const next = structuredClone(prev);
-      addedId = nextId('RM', next.rawMaterials);
+
+      // 1. Resolve or create MaterialMaster
+      let mat = next.materials.find(
+        m => (m.kind || 'Raw Material') === 'Raw Material' && m.name.toLowerCase() === trimmed.toLowerCase()
+      );
+      if (!mat) {
+        const newMatId = nextId('MAT', next.materials);
+        mat = {
+          id: newMatId,
+          name: trimmed,
+          kind: 'Raw Material',
+          unit: newMatUnit
+        };
+        next.materials.push(mat);
+      } else {
+        mat.unit = newMatUnit;
+      }
+
+      // 2. Resolve or create/update MaterialStandard with entered wastage %
+      let std = next.standards.find(
+        s => (s.materialId && s.materialId === mat?.id) || s.material.toLowerCase() === trimmed.toLowerCase()
+      );
+      if (!std) {
+        const newStdId = nextId('STD', next.standards);
+        std = {
+          id: newStdId,
+          materialId: mat.id,
+          material: trimmed,
+          processType: 'Melting & Die-Casting',
+          isDefault: next.standards.length === 0,
+          batchBasisKg: 1000,
+          wastagePct: resolvedWastage,
+          furnaceOilLtr: 0,
+          lubeOilLtr: 0,
+          crucibleLifeKg: 0,
+          linkedConsumables: [],
+          notes: 'Standard created via Raw Material Inventory'
+        };
+        next.standards.push(std);
+      } else {
+        std.wastagePct = resolvedWastage;
+        if (!std.materialId && mat.id) {
+          std.materialId = mat.id;
+        }
+      }
+
+      // 3. Create RawMaterialPool
+      addedPoolId = nextId('RM', next.rawMaterials);
       next.rawMaterials.push({
-        id: addedId,
+        id: addedPoolId,
         name: trimmed,
         category: 'Raw Material',
-        standardId: rawStandardId,
-        materialId: rawMaterialId || rmStd?.materialId || '',
-        ownershipType: rawOwnershipType,
+        standardId: std.id,
+        materialId: mat.id,
+        ownershipType: newMatOwnership,
         partyName: resolvedParty,
-        qty: rawQty,
-        unit: rawUnit,
+        qty: resolvedQty,
+        unit: newMatUnit,
         avgRate: resolvedRate,
-        openingDate: rawOpeningDate || undefined
+        openingDate: newMatOpeningDate || undefined
       });
+
+      // 4. Record history entry
+      const nowDate = new Date().toISOString().slice(0, 10);
+      const nowTs = new Date().toISOString().slice(0, 16).replace('T', ' ');
+      next.materialHistory.unshift({
+        id: nextId('MH', next.materialHistory),
+        date: nowDate,
+        timestamp: nowTs,
+        materialId: mat.id,
+        materialName: trimmed,
+        eventType: 'Material & Pool Created',
+        standardId: std.id,
+        details: `Created pool ${addedPoolId} (${resolvedQty} ${newMatUnit}, ${newMatOwnership}${newMatOwnership === 'Party Material' ? ` - ${resolvedParty}` : ''}, Rate: Rs. ${resolvedRate}, Wastage: ${resolvedWastage}%)`
+      });
+
       return next;
     });
 
-    setRawCatalogKey('');
-    setRawName('');
-    setRawMaterialId('');
-    setRawQty(0);
-    setRawAvgRate(0);
-    showToast(`Added Raw Material Pool ${addedId}: ${trimmed} (${fmtNum(rawQty, 2)} ${rawUnit}).`, 'success');
+    setNewMatName('');
+    setNewMatOwnership('Own Material');
+    setNewMatParty('Internal');
+    setNewMatQty(0);
+    setNewMatUnit('KG');
+    setNewMatOpeningDate(new Date().toISOString().slice(0, 10));
+    setNewMatAvgRate(0);
+    setNewMatWastage(6.0);
+    setShowNewMaterialModal(false);
+    setEditingPoolId(null);
+
+    showToast(
+      `Added New Material ${addedPoolId}: ${trimmed} (${resolvedQty} ${newMatUnit}, ${resolvedWastage}% Wastage).`,
+      'success'
+    );
   };
 
-  const handleAddConsumablePool = (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = consName.trim();
-    const resolvedRate = Number(consAvgRate) || 0;
+  const handleOpenNewConsumableModal = () => {
+    setEditingPoolId(null);
+    setNewMatName('');
+    setNewMatOwnership('Own Material');
+    setNewMatParty('Internal');
+    setNewMatQty(0);
+    setNewMatUnit('Ltr');
+    setNewMatOpeningDate(new Date().toISOString().slice(0, 10));
+    setNewMatAvgRate(0);
+    setNewMatWastage(0);
+    setShowNewMaterialModal(true);
+  };
 
+  const handleOpenEditConsumableProperties = (rm: ERPState['rawMaterials'][number]) => {
+    setEditingPoolId(rm.id);
+    setNewMatName(rm.name);
+    setNewMatOwnership('Own Material');
+    setNewMatParty('Internal');
+    setNewMatQty(Number(rm.qty) || 0);
+    setNewMatUnit((rm.unit === 'KG' ? 'KG' : rm.unit === 'Pcs' ? 'Pcs' : 'Ltr') as any);
+    setNewMatOpeningDate(rm.openingDate || new Date().toISOString().slice(0, 10));
+    setNewMatAvgRate(Number(rm.avgRate) || 0);
+    setNewMatWastage(0);
+    setShowNewMaterialModal(true);
+  };
+
+  const handleCreateConsumableMaterial = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = newMatName.trim();
     if (!trimmed) {
-      showToast('Consumable Pool / Tank Name is required.', 'error');
+      showToast('Consumable Name is required.', 'error');
       return;
     }
-    if (consQty < 0 || resolvedRate < 0) {
+    const resolvedRate = Number(newMatAvgRate) || 0;
+    const resolvedQty = Number(newMatQty) || 0;
+
+    if (resolvedQty < 0 || resolvedRate < 0) {
       showToast('Opening stock quantity and rate cannot be negative.', 'error');
+      return;
+    }
+
+    if (editingPoolId) {
+      updateState(prev => {
+        const next = structuredClone(prev);
+        const pool = next.rawMaterials.find(r => r.id === editingPoolId);
+        if (!pool) return next;
+
+        pool.name = trimmed;
+        pool.qty = resolvedQty;
+        pool.unit = newMatUnit;
+        pool.avgRate = resolvedRate;
+        pool.openingDate = newMatOpeningDate || undefined;
+
+        const nowDate = new Date().toISOString().slice(0, 10);
+        const nowTs = new Date().toISOString().slice(0, 16).replace('T', ' ');
+        next.materialHistory.unshift({
+          id: nextId('MH', next.materialHistory),
+          date: nowDate,
+          timestamp: nowTs,
+          materialId: pool.materialId || 'MAT-CONS',
+          materialName: trimmed,
+          eventType: 'Consumable Pool Updated',
+          standardId: pool.standardId || '',
+          details: `Updated consumable pool ${editingPoolId} (${resolvedQty} ${newMatUnit}, Rate: Rs. ${resolvedRate})`
+        });
+
+        return next;
+      });
+
+      setShowNewMaterialModal(false);
+      setEditingPoolId(null);
+      showToast(`Updated consumable pool ${trimmed} (${editingPoolId}).`, 'success');
       return;
     }
 
@@ -612,24 +923,24 @@ export const RawMaterialsView: React.FC<CommonViewProps> = ({ state, updateState
         id: addedId,
         name: trimmed,
         category: 'Consumables',
-        standardId: consStandardId,
-        materialId: consMaterialId,
+        standardId: '',
+        materialId: '',
         ownershipType: 'Own Material',
         partyName: 'Internal',
-        qty: consQty,
-        unit: consUnit,
+        qty: resolvedQty,
+        unit: newMatUnit,
         avgRate: resolvedRate,
-        openingDate: consOpeningDate || undefined
+        openingDate: newMatOpeningDate || undefined
       });
       return next;
     });
 
-    setConsCatalogKey('');
-    setConsName('');
-    setConsMaterialId('');
-    setConsQty(0);
-    setConsAvgRate(0);
-    showToast(`Added Consumable Pool ${addedId}: ${trimmed} (${fmtNum(consQty, 2)} ${consUnit}).`, 'success');
+    setNewMatName('');
+    setNewMatQty(0);
+    setNewMatAvgRate(0);
+    setShowNewMaterialModal(false);
+    setEditingPoolId(null);
+    showToast(`Added Consumable Pool ${addedId}: ${trimmed} (${fmtNum(resolvedQty, 2)} ${newMatUnit}).`, 'success');
   };
 
   const allRawMaterialPools = useMemo(
@@ -662,20 +973,24 @@ export const RawMaterialsView: React.FC<CommonViewProps> = ({ state, updateState
     downloadSpreadsheet(
       filePrefix,
       sheetTitle,
-      ['ID', 'Pool Name', 'Pool Type', 'Opening Date', 'Standard ID', 'Ownership', 'Party', 'Stock Qty', 'Unit', 'Avg Rate', 'Own Book Value'],
-      pools.map(r => [
-        r.id,
-        r.name,
-        isConsumablePool(state, r) ? 'Consumable Pool' : 'Raw Material Pool',
-        r.openingDate || '',
-        r.standardId || '',
-        r.ownershipType,
-        r.partyName,
-        Number(r.qty),
-        r.unit,
-        r.ownershipType === 'Own Material' ? Number(r.avgRate || 0) : 0,
-        r.ownershipType === 'Own Material' ? Number((Number(r.qty) * Number(r.avgRate || 0)).toFixed(2)) : 0
-      ]),
+      ['ID', 'Pool Name', 'Pool Type', 'Opening Date', 'Standard ID', 'Wastage %', 'Ownership', 'Party', 'Stock Qty', 'Unit', 'Avg Rate', 'Own Book Value'],
+      pools.map(r => {
+        const linkedStd = r.standardId ? (state.standards || []).find(s => s.id === r.standardId) : null;
+        return [
+          r.id,
+          r.name,
+          isConsumablePool(state, r) ? 'Consumable Pool' : 'Raw Material Pool',
+          r.openingDate || '',
+          r.standardId || '',
+          linkedStd ? `${Number(linkedStd.wastagePct).toFixed(1)}%` : '',
+          r.ownershipType,
+          r.partyName,
+          Number(r.qty),
+          r.unit,
+          r.ownershipType === 'Own Material' ? Number(r.avgRate || 0) : 0,
+          r.ownershipType === 'Own Material' ? Number((Number(r.qty) * Number(r.avgRate || 0)).toFixed(2)) : 0
+        ];
+      }),
       format,
       msg => showToast(msg, 'success')
     );
@@ -729,372 +1044,272 @@ export const RawMaterialsView: React.FC<CommonViewProps> = ({ state, updateState
 
   return (
     <div className="space-y-6">
-      {/* Separated Creation Forms: Base Raw Material Pools vs Process Consumable Pools */}
-      <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
-        {/* Form 1: Base Raw Material Stock Pool */}
-        <form onSubmit={handleAddRawPool} className="bg-white p-5 rounded-xl border border-slate-200 shadow-xs space-y-3.5">
-          <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-100 pb-2.5">
-            <div>
-              <h2 className="text-sm font-bold text-slate-900">+ Add Base Raw Material Stock Pool</h2>
-              <p className="text-xs text-slate-500">
-                Metals, sheets &amp; base alloys tracked per Own Stock or Customer Party custody (KG / Pcs).
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => onNavigate('configurations', 'materials')}
-              className="text-[11px] font-semibold text-slatebrand-700 hover:underline whitespace-nowrap"
-            >
-              Manage Base Materials →
-            </button>
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">Base Material</label>
-              <select
-                value={rawCatalogKey}
-                onChange={e => {
-                  const key = e.target.value;
-                  setRawCatalogKey(key);
-                  if (key === '__custom__') {
-                    setRawName('');
-                    setRawMaterialId('');
-                    return;
-                  }
-                  const chosen = rawMaterialCatalog.find(o => o.key === key);
-                  if (!chosen) return;
-                  setRawName(chosen.defaultName);
-                  setRawUnit(chosen.unit === 'Pcs' ? 'Pcs' : 'KG');
-                  setRawMaterialId(chosen.materialId || '');
-                  if (chosen.standardId !== undefined) setRawStandardId(chosen.standardId);
-                }}
-                className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
-              >
-                <option value="">-- Choose Base Material --</option>
-                {rawMaterialCatalog.some(o => o.group === 'Base Materials') && (
-                  <optgroup label="Configured Base Materials">
-                    {rawMaterialCatalog
-                      .filter(o => o.group === 'Base Materials')
-                      .map(o => (
-                        <option key={o.key} value={o.key}>
-                          {o.label}
-                        </option>
-                      ))}
-                  </optgroup>
-                )}
-                {rawMaterialCatalog.some(o => o.group === 'Existing Pools') && (
-                  <optgroup label="Existing Raw Material Pools">
-                    {rawMaterialCatalog
-                      .filter(o => o.group === 'Existing Pools')
-                      .map(o => (
-                        <option key={o.key} value={o.key}>
-                          {o.label}
-                        </option>
-                      ))}
-                  </optgroup>
-                )}
-                <option value="__custom__">Other / Custom Material Name...</option>
-              </select>
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">Raw Material Pool Name *</label>
-              <input
-                type="text"
-                value={rawName}
-                onChange={e => setRawName(e.target.value)}
-                placeholder="e.g. Own Silver Stock or Party Silver"
-                required
-                className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">Material Standard</label>
-              <select
-                value={rawStandardId}
-                onChange={e => setRawStandardId(e.target.value)}
-                className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
-              >
-                <option value="">Default / None</option>
-                {(state.standards || []).map(s => (
-                  <option key={s.id} value={s.id}>
-                    {s.id}: {s.material}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">Ownership Type</label>
-              <select
-                value={rawOwnershipType}
-                onChange={e => handleRawOwnerChange(e.target.value as 'Own Material' | 'Party Material')}
-                className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
-              >
-                <option value="Own Material">Own Material</option>
-                <option value="Party Material">Party Material</option>
-              </select>
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">Party / Owner</label>
-              <select
-                value={rawPartyName}
-                onChange={e => setRawPartyName(e.target.value)}
-                disabled={rawOwnershipType === 'Own Material'}
-                className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white disabled:bg-slate-100"
-              >
-                <option value="Internal">Internal (Own Company)</option>
-                {state.customers.map(c => (
-                  <option key={c.id} value={c.name}>
-                    {c.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">Opening Qty &amp; Unit</label>
-              <div className="flex gap-1.5">
-                <NumericInput
-                  min={0}
-                  step="0.01"
-                  value={rawQty}
-                  onValueChange={setRawQty}
-                  className="w-full px-2.5 py-2 text-xs font-mono tabular-nums border border-slate-300 rounded-lg"
-                />
-                <select
-                  value={rawUnit}
-                  onChange={e => setRawUnit(e.target.value as 'KG' | 'Pcs')}
-                  className="px-2 py-2 text-xs border border-slate-300 rounded-lg bg-white"
-                >
-                  <option value="KG">KG</option>
-                  <option value="Pcs">Pcs</option>
-                </select>
-              </div>
-            </div>
-            <div className="sm:col-span-2 grid grid-cols-1 sm:grid-cols-3 gap-2 items-end">
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Opening Stock Date</label>
-                <input
-                  type="date"
-                  value={rawOpeningDate}
-                  onChange={e => setRawOpeningDate(e.target.value)}
-                  className="w-full px-2.5 py-2 text-xs border border-slate-300 rounded-lg bg-white"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Own Rate (Rs.)</label>
-                <NumericInput
-                  min={0}
-                  step="0.01"
-                  value={rawAvgRate}
-                  onValueChange={setRawAvgRate}
-                  disabled={rawOwnershipType === 'Party Material'}
-                  className="w-full px-2.5 py-2 text-xs font-mono tabular-nums border border-slate-300 rounded-lg disabled:bg-slate-100"
-                />
+      {/* + NEW / EDIT MATERIAL MODAL */}
+      {showNewMaterialModal && (
+        <div
+          onClick={e => {
+            if (e.target === e.currentTarget) handleCloseMaterialModal();
+          }}
+          className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs z-[46] flex items-center justify-center p-4 no-print"
+        >
+          <div className="bg-white rounded-xl shadow-2xl border border-slate-200 max-w-xl w-full max-h-[90vh] overflow-y-auto">
+            <div className="px-5 py-4 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 rounded-lg bg-slatebrand-700 text-white">
+                  {editingPoolId ? <Pencil className="w-5 h-5" /> : <PlusCircle className="w-5 h-5" />}
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">
+                    {editingPoolId ? `Edit Material Properties (${editingPoolId})` : '+ New Raw Material'}
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    {editingPoolId
+                      ? 'Modify material specifications, ownership custody, opening stock, rate, and wastage norm.'
+                      : 'Define material properties, custody ownership, opening stock, rate, and production wastage norm.'}
+                  </p>
+                </div>
               </div>
               <button
-                type="submit"
-                className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slatebrand-700 hover:bg-slatebrand-800 rounded-lg shrink-0 whitespace-nowrap"
+                type="button"
+                onClick={handleCloseMaterialModal}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 transition shrink-0"
+                aria-label="Close popup"
               >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Add Raw Material Pool</span>
+                <X className="w-4 h-4" />
               </button>
             </div>
-          </div>
-        </form>
 
-        {/* Form 2: Process Consumables & Tooling Pool */}
-        <form onSubmit={handleAddConsumablePool} className="bg-white p-5 rounded-xl border border-amber-200/80 shadow-xs space-y-3.5">
-          <div className="flex flex-wrap items-start justify-between gap-2 border-b border-amber-100 pb-2.5">
-            <div>
-              <h2 className="text-sm font-bold text-slate-900">+ Add Consumable &amp; Tooling Stock Pool</h2>
-              <p className="text-xs text-slate-500">
-                Furnace oil, drawing/lube oil, crucibles, flux &amp; dies deducted automatically during production.
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => onNavigate('configurations', 'materials')}
-              className="text-[11px] font-semibold text-amber-800 hover:underline whitespace-nowrap"
-            >
-              Manage Consumables →
-            </button>
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">Process Consumable</label>
-              <select
-                value={consCatalogKey}
-                onChange={e => {
-                  const key = e.target.value;
-                  setConsCatalogKey(key);
-                  if (key === '__custom__') {
-                    setConsName('');
-                    setConsMaterialId('');
-                    return;
-                  }
-                  const chosen = consumableCatalog.find(o => o.key === key);
-                  if (!chosen) return;
-                  setConsName(chosen.defaultName);
-                  setConsUnit(chosen.unit);
-                  setConsMaterialId(chosen.materialId || '');
-                  if (chosen.standardId !== undefined) setConsStandardId(chosen.standardId);
-                }}
-                className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
-              >
-                <option value="">-- Choose Consumable --</option>
-                {consumableCatalog.some(o => o.group === 'Consumables & Supplies') && (
-                  <optgroup label="Consumables &amp; Furnace Supplies">
-                    {consumableCatalog
-                      .filter(o => o.group === 'Consumables & Supplies')
-                      .map(o => (
-                        <option key={o.key} value={o.key}>
-                          {o.label}
-                        </option>
-                      ))}
-                  </optgroup>
-                )}
-                {consumableCatalog.some(o => o.group === 'Existing Pools') && (
-                  <optgroup label="Existing Consumable Pools">
-                    {consumableCatalog
-                      .filter(o => o.group === 'Existing Pools')
-                      .map(o => (
-                        <option key={o.key} value={o.key}>
-                          {o.label}
-                        </option>
-                      ))}
-                  </optgroup>
-                )}
-                <option value="__custom__">Other / Custom Consumable...</option>
-              </select>
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">Tank / Consumable Pool Name *</label>
-              <input
-                type="text"
-                value={consName}
-                onChange={e => setConsName(e.target.value)}
-                placeholder="e.g. Furnace Oil Tank, Graphite Crucible"
-                required
-                className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">Linked Standard (Optional)</label>
-              <select
-                value={consStandardId}
-                onChange={e => setConsStandardId(e.target.value)}
-                className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
-              >
-                <option value="">All / General Store</option>
-                {(state.standards || []).map(s => (
-                  <option key={s.id} value={s.id}>
-                    {s.id}: {s.material}
-                  </option>
+            <form onSubmit={handleCreateNewMaterial} className="p-5 space-y-4">
+              <datalist id="existing-raw-materials-list">
+                {baseMaterialMasters.map(m => (
+                  <option key={m.id} value={m.name} />
                 ))}
-              </select>
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">Custody</label>
-              <input
-                type="text"
-                value="Own Company Store (Internal)"
-                disabled
-                className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-slate-100 text-slate-600"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">Opening Qty &amp; Unit</label>
-              <div className="flex gap-1.5">
-                <NumericInput
-                  min={0}
-                  step="0.01"
-                  value={consQty}
-                  onValueChange={setConsQty}
-                  className="w-full px-2.5 py-2 text-xs font-mono tabular-nums border border-slate-300 rounded-lg"
-                />
-                <select
-                  value={consUnit}
-                  onChange={e => setConsUnit(e.target.value as 'Ltr' | 'KG' | 'Pcs')}
-                  className="px-2 py-2 text-xs border border-slate-300 rounded-lg bg-white"
-                >
-                  <option value="Ltr">Ltr</option>
-                  <option value="Pcs">Pcs</option>
-                  <option value="KG">KG</option>
-                </select>
-              </div>
-            </div>
-            <div className="sm:col-span-2 grid grid-cols-1 sm:grid-cols-3 gap-2 items-end">
+              </datalist>
+
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Opening Stock Date</label>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  1. Material Name *
+                </label>
                 <input
-                  type="date"
-                  value={consOpeningDate}
-                  onChange={e => setConsOpeningDate(e.target.value)}
-                  className="w-full px-2.5 py-2 text-xs border border-slate-300 rounded-lg bg-white"
+                  type="text"
+                  list="existing-raw-materials-list"
+                  value={newMatName}
+                  onChange={e => handleNewMatNameChange(e.target.value)}
+                  placeholder="e.g. Pure Silver 99.9, Brass Scrap, Copper Wire"
+                  required
+                  autoFocus
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
                 />
               </div>
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Avg Rate (Rs.)</label>
-                <NumericInput
-                  min={0}
-                  step="0.01"
-                  value={consAvgRate}
-                  onValueChange={setConsAvgRate}
-                  className="w-full px-2.5 py-2 text-xs font-mono tabular-nums border border-slate-300 rounded-lg"
-                />
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    2. Ownership Type *
+                  </label>
+                  <select
+                    value={newMatOwnership}
+                    onChange={e => handleNewMatOwnerChange(e.target.value as OwnershipType)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white font-medium"
+                  >
+                    <option value="Own Material">Own Material</option>
+                    <option value="Party Material">Party Material (Customer Custody)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    3. Party / Owner *
+                  </label>
+                  {newMatOwnership === 'Own Material' ? (
+                    <input
+                      type="text"
+                      value="Internal (Own Company)"
+                      disabled
+                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-slate-100 text-slate-600 cursor-not-allowed"
+                    />
+                  ) : (
+                    <select
+                      value={newMatParty}
+                      onChange={e => setNewMatParty(e.target.value)}
+                      required
+                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white font-medium"
+                    >
+                      {state.customers.length === 0 ? (
+                        <option value="">No customers found — add one in Configurations</option>
+                      ) : (
+                        state.customers.map(c => (
+                          <option key={c.id} value={c.name}>
+                            {c.name}
+                          </option>
+                        ))
+                      )}
+                    </select>
+                  )}
+                </div>
               </div>
-              <button
-                type="submit"
-                className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-amber-700 hover:bg-amber-800 rounded-lg shrink-0 whitespace-nowrap"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Add Consumable</span>
-              </button>
-            </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    4. Opening Stock Quantity &amp; Unit *
+                  </label>
+                  <div className="flex gap-2">
+                    <NumericInput
+                      min={0}
+                      step="0.01"
+                      value={newMatQty}
+                      onValueChange={setNewMatQty}
+                      className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-lg bg-white"
+                    />
+                    <select
+                      value={newMatUnit}
+                      onChange={e => setNewMatUnit(e.target.value as any)}
+                      className="w-24 px-2 py-2 text-sm border border-slate-300 rounded-lg bg-white font-medium"
+                    >
+                      <option value="KG">KG</option>
+                      <option value="Pcs">Pcs</option>
+                      <option value="Ltr">Ltr</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    5. Opening Stock Date
+                  </label>
+                  <input
+                    type="date"
+                    value={newMatOpeningDate}
+                    onChange={e => setNewMatOpeningDate(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    6. Rate {newMatOwnership === 'Own Material' ? `(Rs. / ${newMatUnit})` : '(Party Material)'}
+                  </label>
+                  {newMatOwnership === 'Own Material' ? (
+                    <NumericInput
+                      min={0}
+                      step="any"
+                      value={newMatAvgRate}
+                      onValueChange={setNewMatAvgRate}
+                      placeholder="0.00"
+                      className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-lg bg-white"
+                    />
+                  ) : (
+                    <input
+                      type="text"
+                      value="Rs. 0 (Party Custody)"
+                      disabled
+                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-slate-100 text-slate-500 cursor-not-allowed"
+                    />
+                  )}
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    7. Process Wastage (%) *
+                  </label>
+                  <div className="relative">
+                    <NumericInput
+                      min={0}
+                      max={99}
+                      step="0.1"
+                      value={newMatWastage}
+                      onValueChange={setNewMatWastage}
+                      className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-lg bg-white pr-8"
+                    />
+                    <span className="absolute right-3 top-2 text-xs font-semibold text-slate-400 pointer-events-none">
+                      %
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    Expected scrap % norm configured automatically for production.
+                  </p>
+                </div>
+              </div>
+
+              <div className="pt-3 border-t border-slate-100 flex items-center justify-end gap-2.5">
+                <button
+                  type="button"
+                  onClick={handleCloseMaterialModal}
+                  className="px-4 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="inline-flex items-center gap-1.5 px-5 py-2 text-xs font-semibold text-white bg-slatebrand-700 hover:bg-slatebrand-800 rounded-lg shadow-xs transition"
+                >
+                  {editingPoolId ? (
+                    <>
+                      <Pencil className="w-3.5 h-3.5" />
+                      <span>Update Properties</span>
+                    </>
+                  ) : (
+                    <>
+                      <Plus className="w-4 h-4" />
+                      <span>Save Material</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </form>
           </div>
-        </form>
-      </div>
+        </div>
+      )}
+
+
 
       {/* Summary KPI & Controls Bar */}
       <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <label className="block text-[11px] font-semibold text-slate-500 mb-1">Raw Material Ownership Filter</label>
-          <div className="inline-flex rounded-lg bg-slate-100 p-1">
-            {(['All', 'Own Material', 'Party Material'] as const).map(opt => (
-              <button
-                key={opt}
-                type="button"
-                onClick={() => setOwnershipFilter(opt)}
-                className={`px-3.5 py-1.5 text-xs font-semibold rounded-md transition whitespace-nowrap ${
-                  ownershipFilter === opt
-                    ? 'bg-white text-slatebrand-800 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                {opt}
-              </button>
-            ))}
+        {showRaw ? (
+          <div>
+            <div className="text-xs font-bold text-slate-900">Base Raw Material Inventory</div>
+            <div className="text-[11px] text-slate-500">
+              {allRawMaterialPools.length} stock pool{allRawMaterialPools.length === 1 ? '' : 's'} tracked across own &amp; party custody
+            </div>
           </div>
-        </div>
+        ) : (
+          <div>
+            <div className="text-xs font-bold text-slate-900">Consumable &amp; Tooling Inventory Summary</div>
+            <div className="text-[11px] text-slate-500">
+              {allConsumablePools.length} stock pool{allConsumablePools.length === 1 ? '' : 's'} tracked in own company store
+            </div>
+          </div>
+        )}
 
         <div className="flex flex-wrap items-center gap-5">
-          <div className="text-right">
-            <div className="text-[11px] font-semibold text-slate-500">Base Raw Metal</div>
-            <div className="text-lg font-bold text-slate-900 font-mono tabular-nums">
-              {fmtNum(totalRawKg, 1)} KG
-              {totalRawPcs > 0 ? <span className="text-xs font-semibold text-slate-500 ml-1.5">+ {fmtNum(totalRawPcs, 0)} Pcs</span> : null}
-            </div>
-          </div>
-          <div className="text-right">
-            <div className="text-[11px] font-semibold text-slate-500">Consumable Oils</div>
-            <div className="text-lg font-bold text-amber-700 font-mono tabular-nums">{fmtNum(totalConsLtr, 1)} Ltr</div>
-          </div>
-          <div className="text-right">
-            <div className="text-[11px] font-semibold text-slate-500">Crucibles / Tooling</div>
-            <div className="text-lg font-bold text-indigo-700 font-mono tabular-nums">
-              {fmtNum(totalConsPcs, 2)} Pcs
-              {totalConsKg > 0 ? <span className="text-xs font-semibold text-slate-500 ml-1.5">+ {fmtNum(totalConsKg, 1)} KG</span> : null}
-            </div>
-          </div>
+          {showConsumables && (
+            <>
+              <div className="text-right">
+                <div className="text-[11px] font-semibold text-slate-500">Consumable Oils</div>
+                <div className="text-lg font-bold text-amber-700 font-mono tabular-nums">{fmtNum(totalConsLtr, 1)} Ltr</div>
+              </div>
+              <div className="text-right">
+                <div className="text-[11px] font-semibold text-slate-500">Crucibles / Tooling</div>
+                <div className="text-lg font-bold text-indigo-700 font-mono tabular-nums">
+                  {fmtNum(totalConsPcs, 2)} Pcs
+                  {totalConsKg > 0 ? <span className="text-xs font-semibold text-slate-500 ml-1.5">+ {fmtNum(totalConsKg, 1)} KG</span> : null}
+                </div>
+              </div>
+            </>
+          )}
+          {showRaw && (
+            <button
+              type="button"
+              onClick={handleOpenNewMaterialModal}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-slatebrand-700 hover:bg-slatebrand-800 rounded-lg shadow-xs transition whitespace-nowrap"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>+ New Raw Material</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => onNavigate('audit')}
@@ -1102,17 +1317,24 @@ export const RawMaterialsView: React.FC<CommonViewProps> = ({ state, updateState
           >
             Reconcile Physical Stock
           </button>
-          <ExportButtons
-            onExport={fmt =>
-              exportRows([...filteredRawPools, ...filteredConsumablePools], 'All_Stock_Pools_Inventory', 'All Stock Pools', fmt)
-            }
-          />
+          {!showRaw && (
+            <ExportButtons
+              onExport={fmt => {
+                if (mode === 'consumables') {
+                  exportRows(filteredConsumablePools, 'Consumable_Stock_Pools', 'Consumable Stock Pools', fmt);
+                } else {
+                  exportRows([...filteredRawPools, ...filteredConsumablePools], 'All_Stock_Pools_Inventory', 'All Stock Pools', fmt);
+                }
+              }}
+            />
+          )}
         </div>
       </div>
 
       {/* Section 1: Base Raw Material Stock Pools */}
+      {showRaw && (
       <div className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden">
-        <div className="px-4 py-3 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2">
+        <div className="px-4 py-3 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-4">
           <div>
             <h3 className="text-sm font-bold text-slate-900">
               Base Raw Material Stock Pools ({allRawMaterialPools.length})
@@ -1121,9 +1343,30 @@ export const RawMaterialsView: React.FC<CommonViewProps> = ({ state, updateState
               Party material is strictly isolated from Own P&amp;L valuation · Linked to Finished Good Items &amp; Production melting
             </p>
           </div>
-          <ExportButtons
-            onExport={fmt => exportRows(filteredRawPools, 'Raw_Material_Stock_Pools', 'Raw Material Pools', fmt)}
-          />
+          <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] font-semibold text-slate-500">Ownership:</span>
+              <div className="inline-flex rounded-lg bg-slate-100 p-0.5">
+                {(['All', 'Own Material', 'Party Material'] as const).map(opt => (
+                  <button
+                    key={opt}
+                    type="button"
+                    onClick={() => setOwnershipFilter(opt)}
+                    className={`px-3 py-1 text-xs font-semibold rounded-md transition whitespace-nowrap ${
+                      ownershipFilter === opt
+                        ? 'bg-white text-slatebrand-800 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {opt}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <ExportButtons
+              onExport={fmt => exportRows(filteredRawPools, 'Raw_Material_Stock_Pools', 'Raw Material Pools', fmt)}
+            />
+          </div>
         </div>
         <FilterBar
           filterState={rawFilters}
@@ -1137,10 +1380,24 @@ export const RawMaterialsView: React.FC<CommonViewProps> = ({ state, updateState
         />
 
         {filteredRawPools.length === 0 ? (
-          <div className="p-8 text-center text-xs text-slate-500">
-            {allRawMaterialPools.length === 0
-              ? 'No base raw material pools found. Use "+ Add Base Raw Material Stock Pool" above to add Own or Party metal stock.'
-              : 'No raw material pools match the selected filters.'}
+          <div className="p-8 text-center text-xs text-slate-500 space-y-3">
+            <div>
+              {allRawMaterialPools.length === 0
+                ? 'No base raw material pools found. Click "+ New Raw Material" above to configure a material with ownership, rate, and wastage.'
+                : 'No raw material pools match the selected filters.'}
+            </div>
+            {allRawMaterialPools.length === 0 && (
+              <div>
+                <button
+                  type="button"
+                  onClick={handleOpenNewMaterialModal}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slatebrand-700 hover:bg-slatebrand-800 rounded-lg shadow-xs transition"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>+ New Raw Material</span>
+                </button>
+              </div>
+            )}
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -1149,7 +1406,7 @@ export const RawMaterialsView: React.FC<CommonViewProps> = ({ state, updateState
                 <tr>
                   <th className="px-4 py-3 font-semibold">Pool ID / Open Date</th>
                   <th className="px-4 py-3 font-semibold">Base Material Pool</th>
-                  <th className="px-4 py-3 font-semibold">Standard</th>
+                  <th className="px-4 py-3 font-semibold">Standard &amp; Wastage</th>
                   <th className="px-4 py-3 font-semibold">Ownership Type</th>
                   <th className="px-4 py-3 font-semibold">Party / Owner</th>
                   <th className="px-4 py-3 font-semibold text-right">Current Book Stock</th>
@@ -1168,12 +1425,27 @@ export const RawMaterialsView: React.FC<CommonViewProps> = ({ state, updateState
                         <div>{rm.id}</div>
                         {rm.openingDate && <div className="text-[10px] font-normal text-slate-500">Open: {rm.openingDate}</div>}
                       </td>
-                      <td className="px-4 py-3 font-semibold text-slate-900">{rm.name}</td>
+                      <td className="px-4 py-3">
+                        <button
+                          type="button"
+                          onClick={() => handleOpenEditProperties(rm)}
+                          title={`Edit properties of ${rm.name} (${rm.id})`}
+                          className="inline-flex items-center gap-1.5 font-semibold text-slatebrand-700 hover:text-slatebrand-900 hover:underline text-left group"
+                        >
+                          <span>{rm.name}</span>
+                          <Pencil className="w-3 h-3 text-slate-400 group-hover:text-slatebrand-700 shrink-0 transition-colors opacity-75" />
+                        </button>
+                      </td>
                       <td className="px-4 py-3 text-slate-600">
                         {linkedStd ? (
-                          <span className="text-[11px] font-mono text-slatebrand-700">
-                            {linkedStd.id} · {linkedStd.material}
-                          </span>
+                          <div className="space-y-0.5">
+                            <div className="text-[11px] font-mono text-slatebrand-700 font-semibold">
+                              {linkedStd.id}
+                            </div>
+                            <div className="text-[11px] font-mono tabular-nums text-slate-700 font-medium">
+                              {Number(linkedStd.wastagePct || 0).toFixed(1)}% Wastage
+                            </div>
+                          </div>
                         ) : (
                           <span className="text-slate-400">—</span>
                         )}
@@ -1198,7 +1470,17 @@ export const RawMaterialsView: React.FC<CommonViewProps> = ({ state, updateState
                         {rm.ownershipType === 'Own Material' ? fmtCurr(bookVal) : 'Rs. 0 (Custody)'}
                       </td>
                       <td className="px-4 py-3 text-right whitespace-nowrap">
-                        {renderRemoveButton(rm, 'Raw Material Pool')}
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => onOpenMaterialLedger?.(rm.id)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-slatebrand-700 bg-slatebrand-50 hover:bg-slatebrand-100 border border-slatebrand-200 rounded-lg transition"
+                          >
+                            <BookOpen className="w-3 h-3" />
+                            <span>Ledger</span>
+                          </button>
+                          {renderRemoveButton(rm, 'Raw Material Pool')}
+                        </div>
                       </td>
                     </tr>
                   );
@@ -1208,8 +1490,10 @@ export const RawMaterialsView: React.FC<CommonViewProps> = ({ state, updateState
           </div>
         )}
       </div>
+      )}
 
       {/* Section 2: Process Consumables & Tooling Stock Pools */}
+      {showConsumables && (
       <div className="bg-white rounded-xl border border-amber-200/80 shadow-xs overflow-hidden">
         <div className="px-4 py-3 border-b border-amber-200/80 bg-amber-50/60 flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -1217,12 +1501,22 @@ export const RawMaterialsView: React.FC<CommonViewProps> = ({ state, updateState
               Process Consumables &amp; Tooling Stock Pools ({allConsumablePools.length})
             </h3>
             <p className="text-[11px] text-slate-600">
-              Furnace oil, drawing/lube oil, crucibles &amp; flux tanks — automatically deducted per Material Standard during production
+              Furnace oil, drawing/lube oil, crucibles &amp; flux tanks — deducted when physically consumed and allocated across production batches by weight
             </p>
           </div>
-          <ExportButtons
-            onExport={fmt => exportRows(filteredConsumablePools, 'Consumable_Stock_Pools', 'Consumable Stock Pools', fmt)}
-          />
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleOpenNewConsumableModal}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-amber-700 hover:bg-amber-800 rounded-lg shadow-xs transition whitespace-nowrap"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>+ New Consumable</span>
+            </button>
+            <ExportButtons
+              onExport={fmt => exportRows(filteredConsumablePools, 'Consumable_Stock_Pools', 'Consumable Stock Pools', fmt)}
+            />
+          </div>
         </div>
         <FilterBar
           filterState={consFilters}
@@ -1248,7 +1542,6 @@ export const RawMaterialsView: React.FC<CommonViewProps> = ({ state, updateState
                 <tr>
                   <th className="px-4 py-3 font-semibold">Pool ID / Open Date</th>
                   <th className="px-4 py-3 font-semibold">Consumable / Tank Name</th>
-                  <th className="px-4 py-3 font-semibold">Linked Standard</th>
                   <th className="px-4 py-3 font-semibold">Custody</th>
                   <th className="px-4 py-3 font-semibold text-right">Current Book Stock</th>
                   <th className="px-4 py-3 font-semibold text-right">Avg Rate</th>
@@ -1259,22 +1552,22 @@ export const RawMaterialsView: React.FC<CommonViewProps> = ({ state, updateState
               <tbody className="divide-y divide-slate-100">
                 {filteredConsumablePools.map(rm => {
                   const bookVal = Number(rm.qty) * Number(rm.avgRate || 0);
-                  const linkedStd = rm.standardId ? (state.standards || []).find(s => s.id === rm.standardId) : null;
                   return (
                     <tr key={rm.id} className="hover:bg-amber-50/30">
                       <td className="px-4 py-3 font-mono font-semibold text-amber-800">
                         <div>{rm.id}</div>
                         {rm.openingDate && <div className="text-[10px] font-normal text-slate-500">Open: {rm.openingDate}</div>}
                       </td>
-                      <td className="px-4 py-3 font-semibold text-slate-900">{rm.name}</td>
-                      <td className="px-4 py-3 text-slate-600">
-                        {linkedStd ? (
-                          <span className="text-[11px] font-mono text-slatebrand-700">
-                            {linkedStd.id} · {linkedStd.material}
-                          </span>
-                        ) : (
-                          <span className="text-slate-400">General Store</span>
-                        )}
+                      <td className="px-4 py-3">
+                        <button
+                          type="button"
+                          onClick={() => handleOpenEditConsumableProperties(rm)}
+                          title={`Edit properties of ${rm.name} (${rm.id})`}
+                          className="inline-flex items-center gap-1.5 font-semibold text-amber-800 hover:text-amber-950 hover:underline text-left group"
+                        >
+                          <span>{rm.name}</span>
+                          <Pencil className="w-3 h-3 text-slate-400 group-hover:text-amber-800 shrink-0 transition-colors opacity-75" />
+                        </button>
                       </td>
                       <td className="px-4 py-3 text-slate-600">Own Store · Internal</td>
                       <td className="px-4 py-3 text-right font-mono tabular-nums font-bold text-slate-900">
@@ -1285,7 +1578,27 @@ export const RawMaterialsView: React.FC<CommonViewProps> = ({ state, updateState
                         {fmtCurr(bookVal)}
                       </td>
                       <td className="px-4 py-3 text-right whitespace-nowrap">
-                        {renderRemoveButton(rm, 'Consumable Pool')}
+                        <div className="inline-flex items-center gap-1.5">
+                          {onOpenConsumableAllocation && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenConsumableAllocation(rm.id)}
+                              title={`Record physical consumption & allocate ${rm.name} across production batches`}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-white bg-amber-600 hover:bg-amber-700 rounded-lg transition"
+                            >
+                              <span>Consume / Allocate</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => onOpenMaterialLedger?.(rm.id)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-lg transition"
+                          >
+                            <BookOpen className="w-3 h-3" />
+                            <span>Ledger</span>
+                          </button>
+                          {renderRemoveButton(rm, 'Consumable Pool')}
+                        </div>
                       </td>
                     </tr>
                   );
@@ -1295,9 +1608,14 @@ export const RawMaterialsView: React.FC<CommonViewProps> = ({ state, updateState
           </div>
         )}
       </div>
+      )}
     </div>
   );
 };
+
+export const ConsumablesInventoryView: React.FC<CommonViewProps> = props => (
+  <RawMaterialsView {...props} mode="consumables" />
+);
 
 // ---------------------------------------------------------------------------
 // COST PER UNIT VIEW
@@ -1682,7 +2000,7 @@ export const CostPerUnitView: React.FC<CommonViewProps> = ({ state, updateState,
             <label className="block text-xs font-semibold text-slate-700 mb-1">Direct Labor (Rs./pc)</label>
             <NumericInput
               min={0}
-              step="0.01"
+              step="any"
               value={directLaborPerPc}
               onValueChange={setDirectLaborPerPc}
               className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-lg"
@@ -1879,7 +2197,13 @@ export const CostPerUnitView: React.FC<CommonViewProps> = ({ state, updateState,
 // ---------------------------------------------------------------------------
 // AUDIT AND ADJUSTMENTS VIEW
 // ---------------------------------------------------------------------------
-export const AuditView: React.FC<CommonViewProps> = ({ state, updateState, onNavigate, showToast }) => {
+export const AuditView: React.FC<CommonViewProps> = ({
+  state,
+  updateState,
+  onNavigate,
+  onOpenMaterialLedger,
+  showToast
+}) => {
   const reconcilableItems = state.rawMaterials.filter(
     r => r.category === 'Consumables' || r.ownershipType === 'Own Material'
   );
@@ -2673,7 +2997,21 @@ export const AuditView: React.FC<CommonViewProps> = ({ state, updateState, onNav
                       <tr key={r.id} className="hover:bg-slate-50">
                         <td className="px-4 py-2 font-mono font-semibold text-amber-800">{r.id}</td>
                         <td className="px-4 py-2 text-slate-600">{r.date}</td>
-                        <td className="px-4 py-2 font-semibold text-slate-900">{r.materialName}</td>
+                        <td className="px-4 py-2 font-semibold text-slate-900">
+                          {r.materialId && onOpenMaterialLedger ? (
+                            <button
+                              type="button"
+                              onClick={() => onOpenMaterialLedger(r.materialId)}
+                              title={`Open ${r.materialName} Stock Ledger`}
+                              className="inline-flex items-center gap-1 text-slatebrand-700 hover:underline text-left"
+                            >
+                              <span>{r.materialName}</span>
+                              <BookOpen className="w-3 h-3 opacity-65 shrink-0" />
+                            </button>
+                          ) : (
+                            r.materialName
+                          )}
+                        </td>
                         <td className="px-4 py-2 text-right font-mono tabular-nums">
                           {fmtNum(r.bookStock, 2)} {r.unit}
                         </td>
@@ -3587,11 +3925,40 @@ export const AuditView: React.FC<CommonViewProps> = ({ state, updateState, onNav
                     </div>
 
                     <div className="flex items-center justify-end">
-                      <div className="text-right">
+                      <div className="text-right space-y-1">
                         <div className="text-[11px] font-medium text-slate-500">Posted: {getAdjustmentPoolName(a)}</div>
                         <div className="text-[11px] font-semibold text-emerald-700 mt-0.5">
                           {a.postingEffect || 'No posting detail recorded'}
                         </div>
+                        {onOpenMaterialLedger && Number(a.adjustmentQtyKg) !== 0 && (
+                          <div className="flex flex-wrap justify-end gap-1.5 pt-1">
+                            {(Array.isArray(a.adjustmentAllocations) && a.adjustmentAllocations.length > 0
+                              ? a.adjustmentAllocations
+                              : a.adjustmentMaterialId
+                                ? [
+                                    {
+                                      materialId: a.adjustmentMaterialId,
+                                      materialName:
+                                        state.rawMaterials.find(r => r.id === a.adjustmentMaterialId)?.name ||
+                                        'Material Pool'
+                                    }
+                                  ]
+                                : []
+                            )
+                              .filter((item, idx, arr) => arr.findIndex(x => x.materialId === item.materialId) === idx)
+                              .map(al => (
+                                <button
+                                  key={al.materialId}
+                                  type="button"
+                                  onClick={() => onOpenMaterialLedger(al.materialId)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-slatebrand-700 bg-slatebrand-50 hover:bg-slatebrand-100 border border-slatebrand-200 rounded-lg"
+                                >
+                                  <BookOpen className="w-3 h-3" />
+                                  <span>Open {al.materialName} Ledger →</span>
+                                </button>
+                              ))}
+                          </div>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -3742,7 +4109,51 @@ export const AuditView: React.FC<CommonViewProps> = ({ state, updateState, onNav
                         <div className="font-semibold text-slate-900">{a.itemName}</div>
                         <div className="text-[11px] text-slate-500">{a.partyName}</div>
                       </td>
-                      <td className="px-4 py-2.5 font-medium text-slate-800">{getAdjustmentPoolName(a)}</td>
+                      <td className="px-4 py-2.5 font-medium text-slate-800">
+                        {onOpenMaterialLedger && Number(a.adjustmentQtyKg) !== 0 ? (
+                          Array.isArray(a.adjustmentAllocations) && a.adjustmentAllocations.length > 0 ? (
+                            <div className="flex flex-wrap gap-1">
+                              {a.adjustmentAllocations.map((al, idx) => (
+                                <button
+                                  key={`${al.materialId}-${idx}`}
+                                  type="button"
+                                  onClick={e => {
+                                    e.stopPropagation();
+                                    onOpenMaterialLedger(al.materialId);
+                                  }}
+                                  title={`Open ${al.materialName} Stock Ledger`}
+                                  className="inline-flex items-center gap-1 text-slatebrand-700 hover:underline font-semibold text-left"
+                                >
+                                  <span>
+                                    {al.materialName}
+                                    {a.adjustmentAllocations!.length > 1
+                                      ? ` (${al.adjustmentQtyKg > 0 ? '+' : ''}${fmtNum(al.adjustmentQtyKg, 2)} kg)`
+                                      : ''}
+                                  </span>
+                                  <BookOpen className="w-3 h-3 opacity-65 shrink-0" />
+                                </button>
+                              ))}
+                            </div>
+                          ) : a.adjustmentMaterialId ? (
+                            <button
+                              type="button"
+                              onClick={e => {
+                                e.stopPropagation();
+                                onOpenMaterialLedger(a.adjustmentMaterialId!);
+                              }}
+                              title="Open Material Stock Ledger"
+                              className="inline-flex items-center gap-1 text-slatebrand-700 hover:underline font-semibold text-left"
+                            >
+                              <span>{getAdjustmentPoolName(a)}</span>
+                              <BookOpen className="w-3 h-3 opacity-65 shrink-0" />
+                            </button>
+                          ) : (
+                            getAdjustmentPoolName(a)
+                          )
+                        ) : (
+                          getAdjustmentPoolName(a)
+                        )}
+                      </td>
                       <td className="px-4 py-2.5 text-right font-mono tabular-nums">
                         {fmtNum(a.verifiedQty ?? a.qtyDispatched)} pcs
                       </td>

@@ -217,6 +217,30 @@ export const erpProductions = pgTable('erp_productions', {
   notes: text('notes').notNull(),
 });
 
+export const erpConsumableAllocations = pgTable('erp_consumable_allocations', {
+  id: serial('id').primaryKey(),
+  userId: integer('user_id').references(() => users.id, { onDelete: 'cascade' }).notNull(),
+  recordId: text('record_id').notNull(),
+  entryDate: text('entry_date').notNull(),
+  periodFrom: text('period_from').notNull(),
+  periodTo: text('period_to').notNull(),
+  poolId: text('pool_id').notNull(),
+  poolName: text('pool_name').notNull(),
+  materialId: text('material_id'),
+  unit: text('unit').notNull(),
+  qtyConsumed: doublePrecision('qty_consumed').notNull(),
+  unitRate: doublePrecision('unit_rate').notNull(),
+  totalCost: doublePrecision('total_cost').notNull(),
+  standardIdFilter: text('standard_id_filter').notNull(),
+  allocationBasis: text('allocation_basis').notNull(),
+  totalBasisWeightKg: doublePrecision('total_basis_weight_kg').notNull(),
+  actualRatePerKg: doublePrecision('actual_rate_per_kg').notNull(),
+  stdTargetPerKg: doublePrecision('std_target_per_kg'),
+  efficiencyVariancePct: doublePrecision('efficiency_variance_pct'),
+  batchAllocationsJson: text('batch_allocations_json'),
+  notes: text('notes').notNull(),
+});
+
 export const erpUnitCosts = pgTable('erp_unit_costs', {
   id: serial('id').primaryKey(),
   userId: integer('user_id').references(() => users.id, { onDelete: 'cascade' }).notNull(),
@@ -446,4 +470,23 @@ export const erpPayments = pgTable('erp_payments', {
   mode: text('mode').notNull(),
   reference: text('reference').notNull(),
   notes: text('notes').notNull(),
+});
+
+export const erpAdjustments = pgTable('erp_adjustments', {
+  id: serial('id').primaryKey(),
+  userId: integer('user_id').references(() => users.id, { onDelete: 'cascade' }).notNull(),
+  recordId: text('record_id').notNull(),
+  date: text('date').notNull(),
+  timestamp: text('timestamp').notNull(),
+  entryKind: text('entry_kind').notNull(),
+  targetModule: text('target_module').notNull(),
+  targetRef: text('target_ref').notNull(),
+  targetLabel: text('target_label').notNull(),
+  direction: text('direction').notNull(),
+  qtyDelta: doublePrecision('qty_delta').notNull(),
+  unit: text('unit').notNull(),
+  amountDelta: doublePrecision('amount_delta').notNull(),
+  reason: text('reason').notNull(),
+  snapshotSummary: text('snapshot_summary').notNull(),
+  postedBy: text('posted_by').notNull(),
 });

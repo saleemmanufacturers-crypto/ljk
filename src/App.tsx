@@ -5,9 +5,13 @@ import {
   ArrowUpRight,
   BarChart3,
   BellRing,
+  BookOpen,
   Boxes,
   Calculator,
+  ChevronDown,
+  ChevronRight,
   Download,
+  Droplets,
   Eraser,
   Factory,
   FileSpreadsheet,
@@ -23,6 +27,8 @@ import {
   ShieldAlert,
   ShoppingCart,
   Sliders,
+  SlidersHorizontal,
+  Sparkles,
   Truck,
   Upload,
   UploadCloud,
@@ -37,6 +43,16 @@ import {
   ToastContainer
 } from './erp/components/SharedUI';
 import { SetupWizard } from './erp/components/SetupWizard';
+import { WorkflowGuideBanner } from './erp/components/WorkflowGuideBanner';
+import {
+  APP_UPDATES,
+  LATEST_APP_UPDATE_ID,
+  loadUpdatesPrefs,
+  saveUpdatesPrefs,
+  type AppUpdateEntry,
+  type UpdateGuideStep,
+  type UpdatesUiPrefs
+} from './erp/updatesRegistry';
 import {
   getBlankState,
   getDefaultState,
@@ -48,6 +64,7 @@ import {
   setPendingUploadMeta,
   STORAGE_KEY
 } from './erp/seed';
+import { groupPendingPayrollsByOperator } from './erp/engine';
 import type { ConfigSubTab, ERPState, MaterialStandard, RouteId, ToastMessage, ToastType } from './erp/types';
 import { isSystemBlank, nextId } from './erp/utils';
 import {
@@ -67,10 +84,17 @@ import {
   GoogleSignInButton,
   type SheetsMetaState
 } from './erp/views/GoogleSheetsBackupView';
-import { AuditView, CostPerUnitView, FinishedGoodsView, RawMaterialsView } from './erp/views/InventoryViews';
+import {
+  AuditView,
+  ConsumablesInventoryView,
+  CostPerUnitView,
+  FinishedGoodsView,
+  RawMaterialsView
+} from './erp/views/InventoryViews';
 import {
   CashBanksView,
   CustomersLedgerView,
+  MaterialsLedgerView,
   PaymentsView,
   ReceiptsView,
   ReportsView,
@@ -78,6 +102,8 @@ import {
 } from './erp/views/LedgersReportsViews';
 import { ProductionView } from './erp/views/ProductionView';
 import { PurchasesView, SalesView } from './erp/views/SalesPurchasesViews';
+import { UpdatesView } from './erp/views/UpdatesView';
+import { AdjustmentsView } from './erp/views/AdjustmentsView';
 
 interface NavItem {
   id: RouteId;
@@ -99,22 +125,29 @@ const NAV_ITEMS: NavItem[] = [
     id: 'production',
     label: 'Production',
     section: 'Operations',
-    subtitle: 'Batch casting / sheet-drawing logs with automatic wastage, oil & crucible consumption',
+    subtitle: 'Daily casting/drawing batches & physical consumable consumption weight allocations',
     icon: Hammer
   },
   {
+    id: 'raw_materials',
+    label: 'Raw Material Inventory',
+    section: 'Operations',
+    subtitle: 'Party-supplied alloys & own ingots tracked by ownership and weight',
+    icon: Layers
+  },
+  {
+    id: 'consumable_inventory',
+    label: 'Consumable Items Inventory',
+    section: 'Operations',
+    subtitle: 'Furnace oils, lube oils, crucibles & tooling pools allocated by production weight',
+    icon: Droplets
+  },
+  {
     id: 'finished_goods',
-    label: 'Finished Goods',
+    label: 'Finished Goods Inventory',
     section: 'Operations',
     subtitle: 'Segregated Party Custody vs Own Material finished stock pools',
     icon: Package
-  },
-  {
-    id: 'raw_materials',
-    label: 'Raw Materials',
-    section: 'Operations',
-    subtitle: 'Party-supplied alloys, own ingots & consumable tanks with live burn comparison',
-    icon: Layers
   },
   {
     id: 'cost_per_unit',
@@ -129,6 +162,13 @@ const NAV_ITEMS: NavItem[] = [
     section: 'Operations',
     subtitle: 'Physical tank dip-stick checks & Dual-Scale anti-theft dispatch gate',
     icon: ShieldAlert
+  },
+  {
+    id: 'adjustments',
+    label: 'Adjustments & Deletions',
+    section: 'Operations',
+    subtitle: 'Remove duplicate/mistake entries safely & record manual stock/balance adjustments',
+    icon: SlidersHorizontal
   },
   {
     id: 'sales',
@@ -180,6 +220,13 @@ const NAV_ITEMS: NavItem[] = [
     icon: Truck
   },
   {
+    id: 'materials_ledger',
+    label: 'Materials Ledger',
+    section: 'Ledgers & Cash',
+    subtitle: 'Running-balance stock ledgers for Raw Materials, Consumables, Production & Audit Adjustments',
+    icon: BookOpen
+  },
+  {
     id: 'receipts',
     label: 'Receipts',
     section: 'Ledgers & Cash',
@@ -213,8 +260,17 @@ const NAV_ITEMS: NavItem[] = [
     section: 'Analytics & Masters',
     subtitle: 'Dual backup to Google Sheets with live spreadsheet data reader',
     icon: FileSpreadsheet
+  },
+  {
+    id: 'updates',
+    label: "What's New & Guides",
+    section: 'Analytics & Masters',
+    subtitle: 'Recent app updates, change highlights & closable step-by-step workflow guides',
+    icon: Sparkles
   }
 ];
+
+const INVENTORY_ROUTES: RouteId[] = ['raw_materials', 'consumable_inventory', 'finished_goods'];
 
 export default function App() {
   const [authUser, setAuthUser] = useState<User | null>(null);
@@ -233,6 +289,7 @@ export default function App() {
   const [activeRoute, setActiveRoute] = useState<RouteId>('dashboard');
   const [configSubTab, setConfigSubTab] = useState<ConfigSubTab>('materials');
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [inventoryMenuOpen, setInventoryMenuOpen] = useState(false);
   const [wizardMode, setWizardMode] = useState(false);
 
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
@@ -246,6 +303,16 @@ export default function App() {
 
   const [quickPopupItemCode, setQuickPopupItemCode] = useState<string | null>(null);
   const [editingItemCode, setEditingItemCode] = useState<string | null>(null);
+  const [selectedMaterialPoolId, setSelectedMaterialPoolId] = useState<string>('');
+  const [prodSubTab, setProdSubTab] = useState<'batches' | 'consumables' | undefined>(undefined);
+  const [prodConsumablePoolId, setProdConsumablePoolId] = useState<string>('');
+  const [materialLedgerReturn, setMaterialLedgerReturn] = useState<{
+    route: RouteId;
+    subTab?: ConfigSubTab;
+    label: string;
+  } | null>(null);
+  const [updatesPrefs, setUpdatesPrefs] = useState<UpdatesUiPrefs>(() => loadUpdatesPrefs(null));
+  const [activeGuideId, setActiveGuideId] = useState<string | null>(null);
 
   const [stdModal, setStdModal] = useState<{
     open: boolean;
@@ -261,9 +328,9 @@ export default function App() {
       isDefault: false,
       batchBasisKg: 1000,
       wastagePct: 6,
-      furnaceOilLtr: 200,
-      lubeOilLtr: 3,
-      crucibleLifeKg: 5000,
+      furnaceOilLtr: 0,
+      lubeOilLtr: 0,
+      crucibleLifeKg: 0,
       notes: ''
     }
   });
@@ -498,6 +565,30 @@ export default function App() {
 
   useEffect(() => {
     if (!authUser || !hasLoadedWorkspace) return;
+    const loaded = loadUpdatesPrefs(authUser.uid);
+    const latestUpdate = APP_UPDATES[0];
+    if (
+      latestUpdate &&
+      loaded.notifiedToastId !== latestUpdate.id &&
+      !loaded.acknowledgedIds.includes(latestUpdate.id)
+    ) {
+      const nextPrefs: UpdatesUiPrefs = {
+        ...loaded,
+        notifiedToastId: latestUpdate.id
+      };
+      saveUpdatesPrefs(nextPrefs, authUser.uid);
+      setUpdatesPrefs(nextPrefs);
+      showToast(
+        `New update available: ${latestUpdate.title}. Open What's New & Guides to review instructions.`,
+        'info'
+      );
+    } else {
+      setUpdatesPrefs(loaded);
+    }
+  }, [authUser, hasLoadedWorkspace]);
+
+  useEffect(() => {
+    if (!authUser || !hasLoadedWorkspace) return;
 
     if (skipNextSaveRef.current) {
       skipNextSaveRef.current = false;
@@ -570,11 +661,103 @@ export default function App() {
 
   const handleNavigate = (route: RouteId, subTab?: ConfigSubTab) => {
     setWizardMode(false);
+    if (route !== 'materials_ledger') {
+      setMaterialLedgerReturn(null);
+    }
+    if (INVENTORY_ROUTES.includes(route)) {
+      setInventoryMenuOpen(true);
+    }
     setActiveRoute(route);
     if (route === 'configurations' && subTab) {
       setConfigSubTab(subTab);
     }
     setSidebarOpen(false);
+  };
+
+  const handleOpenMaterialLedger = (
+    poolId: string,
+    returnTo?: { route: RouteId; subTab?: ConfigSubTab; label: string }
+  ) => {
+    setWizardMode(false);
+    setSelectedMaterialPoolId(poolId);
+    setMaterialLedgerReturn(returnTo || null);
+    setActiveRoute('materials_ledger');
+    setSidebarOpen(false);
+  };
+
+  const handleOpenConsumableAllocation = (poolId: string) => {
+    setWizardMode(false);
+    setProdSubTab('consumables');
+    setProdConsumablePoolId(poolId);
+    setActiveRoute('production');
+    setSidebarOpen(false);
+  };
+
+  const commitUpdatesPrefs = (updater: (prev: UpdatesUiPrefs) => UpdatesUiPrefs) => {
+    setUpdatesPrefs(prev => {
+      const next = updater(prev);
+      saveUpdatesPrefs(next, authUser?.uid);
+      return next;
+    });
+  };
+
+  const handleAcknowledgeUpdate = (updateId: string) => {
+    commitUpdatesPrefs(prev => ({
+      ...prev,
+      acknowledgedIds: prev.acknowledgedIds.includes(updateId)
+        ? prev.acknowledgedIds
+        : [...prev.acknowledgedIds, updateId],
+      dismissedBannerId: updateId === LATEST_APP_UPDATE_ID ? updateId : prev.dismissedBannerId
+    }));
+  };
+
+  const handleAcknowledgeAllUpdates = () => {
+    const allIds = APP_UPDATES.map(u => u.id);
+    commitUpdatesPrefs(prev => ({
+      ...prev,
+      acknowledgedIds: allIds,
+      dismissedBannerId: LATEST_APP_UPDATE_ID
+    }));
+    showToast('All updates marked as read.', 'success');
+  };
+
+  const handleDismissUpdateBanner = () => {
+    commitUpdatesPrefs(prev => ({
+      ...prev,
+      dismissedBannerId: LATEST_APP_UPDATE_ID
+    }));
+  };
+
+  const handleToggleInlineGuide = (updateId: string, open: boolean) => {
+    commitUpdatesPrefs(prev => ({
+      ...prev,
+      closedGuideIds: open
+        ? prev.closedGuideIds.filter(id => id !== updateId)
+        : prev.closedGuideIds.includes(updateId)
+          ? prev.closedGuideIds
+          : [...prev.closedGuideIds, updateId]
+    }));
+  };
+
+  const handleJumpStep = (step: UpdateGuideStep, markReadUpdateId?: string) => {
+    if (markReadUpdateId) {
+      handleAcknowledgeUpdate(markReadUpdateId);
+    }
+    if (!step.targetRoute) return;
+    setWizardMode(false);
+    if (step.targetRoute === 'production' && step.targetProdSubTab) {
+      setProdSubTab(step.targetProdSubTab);
+    }
+    handleNavigate(step.targetRoute, step.targetSubTab);
+  };
+
+  const handleLaunchScreenGuide = (update: AppUpdateEntry) => {
+    setWizardMode(false);
+    setActiveGuideId(update.id);
+    if (update.primaryRoute === 'production' && update.primaryProdSubTab) {
+      setProdSubTab(update.primaryProdSubTab);
+    }
+    handleNavigate(update.primaryRoute, update.primarySubTab);
   };
 
   const openStandardEditor = (mode: 'edit' | 'new', partialStd?: Partial<MaterialStandard>) => {
@@ -591,12 +774,10 @@ export default function App() {
           isDefault: Boolean(partialStd.isDefault),
           batchBasisKg: Number(partialStd.batchBasisKg) || 1000,
           wastagePct: Number(partialStd.wastagePct) || 0,
-          furnaceOilLtr: Number(partialStd.furnaceOilLtr) || 0,
-          lubeOilLtr: Number(partialStd.lubeOilLtr) || 0,
-          crucibleLifeKg: Number(partialStd.crucibleLifeKg) || 0,
-          linkedConsumables: Array.isArray(partialStd.linkedConsumables)
-            ? partialStd.linkedConsumables.map(lc => ({ ...lc }))
-            : undefined,
+          furnaceOilLtr: 0,
+          lubeOilLtr: 0,
+          crucibleLifeKg: 0,
+          linkedConsumables: [],
           notes: partialStd.notes || ''
         }
       });
@@ -612,12 +793,10 @@ export default function App() {
           isDefault: false,
           batchBasisKg: 1000,
           wastagePct: 6.0,
-          furnaceOilLtr: 200,
-          lubeOilLtr: 3.0,
-          crucibleLifeKg: 5000,
-          linkedConsumables: Array.isArray(partialStd?.linkedConsumables)
-            ? partialStd.linkedConsumables.map(lc => ({ ...lc }))
-            : [],
+          furnaceOilLtr: 0,
+          lubeOilLtr: 0,
+          crucibleLifeKg: 0,
+          linkedConsumables: [],
           notes: ''
         }
       });
@@ -636,18 +815,7 @@ export default function App() {
       return;
     }
 
-    const linkedDesc =
-      payload.linkedConsumables.length > 0
-        ? payload.linkedConsumables
-            .map(lc =>
-              lc.rateType === 'life_kg'
-                ? `${lc.consumableName}: 1 ${lc.unit}/${lc.rateValue}kg`
-                : `${lc.consumableName}: ${lc.rateValue} ${lc.unit}/${payload.batchBasisKg}kg`
-            )
-            .join(', ')
-        : `Primary Oil ${payload.furnaceOilLtr} Ltr, Lube Oil ${payload.lubeOilLtr} Ltr, Tool/Pot Life ${payload.crucibleLifeKg} kg`;
-
-    const summaryStr = `${payload.processType}, Basis ${payload.batchBasisKg} kg, Wastage ${payload.wastagePct}%, Linked [${linkedDesc}]${
+    const summaryStr = `${payload.processType}, Basis ${payload.batchBasisKg} kg, Wastage ${payload.wastagePct}%${
       payload.isDefault ? ' [Default]' : ''
     }`;
 
@@ -666,10 +834,10 @@ export default function App() {
           isDefault: payload.isDefault || nextStds.length === 0,
           batchBasisKg: payload.batchBasisKg,
           wastagePct: payload.wastagePct,
-          furnaceOilLtr: payload.furnaceOilLtr,
-          lubeOilLtr: payload.lubeOilLtr,
-          crucibleLifeKg: payload.crucibleLifeKg,
-          linkedConsumables: payload.linkedConsumables,
+          furnaceOilLtr: 0,
+          lubeOilLtr: 0,
+          crucibleLifeKg: 0,
+          linkedConsumables: [],
           notes: payload.notes
         });
       } else {
@@ -683,10 +851,10 @@ export default function App() {
                 isDefault: payload.isDefault ? true : s.isDefault,
                 batchBasisKg: payload.batchBasisKg,
                 wastagePct: payload.wastagePct,
-                furnaceOilLtr: payload.furnaceOilLtr,
-                lubeOilLtr: payload.lubeOilLtr,
-                crucibleLifeKg: payload.crucibleLifeKg,
-                linkedConsumables: payload.linkedConsumables,
+                furnaceOilLtr: 0,
+                lubeOilLtr: 0,
+                crucibleLifeKg: 0,
+                linkedConsumables: [],
                 notes: payload.notes
               }
             : s
@@ -773,10 +941,24 @@ export default function App() {
   };
 
   const openAuditsCount = state.audits.filter(a => a.status === 'Open Investigation').length;
-  const pendingPayrollCount = state.payrolls.filter(p => p.paymentStatus === 'Pending Approval').length;
+  const pendingPayrollCount = groupPendingPayrollsByOperator(state).length;
   const pendingFlagsCount =
     (state.consumptionFlags || []).filter(f => f.status === 'Pending').length +
     (state.itemWeightFlags || []).filter(f => f.status === 'Pending').length;
+  const unreadUpdatesCount = APP_UPDATES.filter(
+    u => !updatesPrefs.acknowledgedIds.includes(u.id)
+  ).length;
+  const latestUpdate = APP_UPDATES[0];
+  const showUpdateNotificationBanner =
+    !wizardMode &&
+    activeRoute !== 'updates' &&
+    Boolean(latestUpdate) &&
+    !updatesPrefs.acknowledgedIds.includes(latestUpdate.id) &&
+    updatesPrefs.dismissedBannerId !== latestUpdate.id;
+  const activeGuideUpdate =
+    activeGuideId && !wizardMode && activeRoute !== 'updates'
+      ? APP_UPDATES.find(u => u.id === activeGuideId) || null
+      : null;
 
   const activeNav = NAV_ITEMS.find(n => n.id === activeRoute) || NAV_ITEMS[0];
   const sections = ['Operations', 'Financials', 'Ledgers & Cash', 'Analytics & Masters'];
@@ -902,9 +1084,10 @@ export default function App() {
                 {sec}
               </div>
               <div className="space-y-0.5">
-                {NAV_ITEMS.filter(n => n.section === sec).map(item => {
+                {NAV_ITEMS.filter(n => n.section === sec && !INVENTORY_ROUTES.includes(n.id)).map(item => {
                   const Icon = item.icon;
                   const active = activeRoute === item.id;
+                  const isInventoryActive = INVENTORY_ROUTES.includes(activeRoute);
                   const badge =
                     item.id === 'audit'
                       ? openAuditsCount
@@ -912,34 +1095,88 @@ export default function App() {
                         ? pendingPayrollCount
                         : item.id === 'configurations'
                           ? pendingFlagsCount
-                          : 0;
+                          : item.id === 'updates'
+                            ? unreadUpdatesCount
+                            : 0;
+                  const inventorySubItems = NAV_ITEMS.filter(n => INVENTORY_ROUTES.includes(n.id));
                   return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => handleNavigate(item.id)}
-                      className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs font-medium transition ${
-                        active
-                          ? 'bg-slatebrand-700 text-white shadow-xs'
-                          : 'text-slate-300 hover:bg-slatebrand-900 hover:text-white'
-                      }`}
-                    >
-                      <span className="flex items-center gap-2.5 truncate">
-                        <Icon className="w-4 h-4 shrink-0" />
-                        <span className="truncate">{item.label}</span>
-                      </span>
-                      {badge > 0 && (
-                        <span
-                          className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold ${
-                            item.id === 'audit'
-                              ? 'bg-rose-500 text-white'
-                              : 'bg-amber-500 text-slate-950'
-                          }`}
-                        >
-                          {badge}
+                    <React.Fragment key={item.id}>
+                      <button
+                        type="button"
+                        onClick={() => handleNavigate(item.id)}
+                        className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs font-medium transition ${
+                          active
+                            ? 'bg-slatebrand-700 text-white shadow-xs'
+                            : 'text-slate-300 hover:bg-slatebrand-900 hover:text-white'
+                        }`}
+                      >
+                        <span className="flex items-center gap-2.5 truncate">
+                          <Icon className="w-4 h-4 shrink-0" />
+                          <span className="truncate">{item.label}</span>
                         </span>
+                        {badge > 0 && (
+                          <span
+                            className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold ${
+                              item.id === 'audit'
+                                ? 'bg-rose-500 text-white'
+                                : 'bg-amber-500 text-slate-950'
+                            }`}
+                          >
+                            {badge}
+                          </span>
+                        )}
+                      </button>
+
+                      {item.id === 'production' && (
+                        <div>
+                          <button
+                            type="button"
+                            onClick={() => setInventoryMenuOpen(prev => !prev)}
+                            aria-expanded={inventoryMenuOpen}
+                            className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs font-medium transition ${
+                              isInventoryActive && !inventoryMenuOpen
+                                ? 'bg-slatebrand-700 text-white shadow-xs'
+                                : isInventoryActive
+                                  ? 'bg-slatebrand-900/90 text-white'
+                                  : 'text-slate-300 hover:bg-slatebrand-900 hover:text-white'
+                            }`}
+                          >
+                            <span className="flex items-center gap-2.5 truncate">
+                              <Boxes className="w-4 h-4 shrink-0" />
+                              <span className="truncate">Inventory</span>
+                            </span>
+                            {inventoryMenuOpen ? (
+                              <ChevronDown className="w-3.5 h-3.5 shrink-0 text-slate-300" />
+                            ) : (
+                              <ChevronRight className="w-3.5 h-3.5 shrink-0 text-slate-400" />
+                            )}
+                          </button>
+                          {inventoryMenuOpen && (
+                            <div className="mt-0.5 ml-3 pl-2.5 border-l border-slatebrand-800 space-y-0.5">
+                              {inventorySubItems.map(sub => {
+                                const SubIcon = sub.icon;
+                                const subActive = activeRoute === sub.id;
+                                return (
+                                  <button
+                                    key={sub.id}
+                                    type="button"
+                                    onClick={() => handleNavigate(sub.id)}
+                                    className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-[11px] font-medium transition whitespace-nowrap ${
+                                      subActive
+                                        ? 'bg-slatebrand-700 text-white shadow-xs'
+                                        : 'text-slate-300 hover:bg-slatebrand-900 hover:text-white'
+                                    }`}
+                                  >
+                                    <SubIcon className="w-3.5 h-3.5 shrink-0" />
+                                    <span className="truncate">{sub.label}</span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
                       )}
-                    </button>
+                    </React.Fragment>
                   );
                 })}
               </div>
@@ -1023,6 +1260,20 @@ export default function App() {
                 <span>Pending Wages ({pendingPayrollCount})</span>
               </button>
             )}
+
+            <button
+              type="button"
+              onClick={() => handleNavigate('updates')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border transition whitespace-nowrap ${
+                unreadUpdatesCount > 0
+                  ? 'text-slatebrand-900 bg-slatebrand-50 hover:bg-slatebrand-100 border-slatebrand-300'
+                  : 'text-slate-700 bg-white hover:bg-slate-50 border-slate-200'
+              }`}
+              title="View what's new and step-by-step workflow guides"
+            >
+              <Sparkles className={`w-3.5 h-3.5 ${unreadUpdatesCount > 0 ? 'text-slatebrand-700' : 'text-slate-500'}`} />
+              <span>{unreadUpdatesCount > 0 ? `Updates (${unreadUpdatesCount})` : "What's New"}</span>
+            </button>
 
             <button
               type="button"
@@ -1132,6 +1383,68 @@ export default function App() {
               </div>
             </div>
           )}
+          {showUpdateNotificationBanner && latestUpdate && (
+            <div className="mb-4 px-4 py-3.5 rounded-xl bg-white border border-slatebrand-200 shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-3 no-print">
+              <div className="flex items-start gap-3 min-w-0">
+                <div className="p-2 rounded-lg bg-slatebrand-50 text-slatebrand-700 border border-slatebrand-100 shrink-0 mt-0.5">
+                  <Sparkles className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 tabular-nums">
+                    <span className="font-bold text-slatebrand-700">New App Update</span>
+                    <span aria-hidden="true">·</span>
+                    <span>Version {latestUpdate.version}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{latestUpdate.date}</span>
+                  </div>
+                  <div className="text-sm font-bold text-slate-900 mt-0.5">
+                    {latestUpdate.title}
+                  </div>
+                  <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
+                    {latestUpdate.summary}
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => handleLaunchScreenGuide(latestUpdate)}
+                  className="px-3.5 py-1.5 text-xs font-semibold text-white bg-slatebrand-700 hover:bg-slatebrand-800 rounded-lg transition-colors whitespace-nowrap"
+                >
+                  Open Step-by-Step Guide
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleNavigate('updates')}
+                  className="px-3 py-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap"
+                >
+                  See What&apos;s New
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDismissUpdateBanner}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-500 hover:text-slate-800 hover:bg-slate-100 rounded-lg transition-colors whitespace-nowrap"
+                  aria-label="Dismiss update notification"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  <span>Dismiss</span>
+                </button>
+              </div>
+            </div>
+          )}
+          {activeGuideUpdate && (
+            <WorkflowGuideBanner
+              update={activeGuideUpdate}
+              isAcknowledged={updatesPrefs.acknowledgedIds.includes(activeGuideUpdate.id)}
+              onJumpStep={step => handleJumpStep(step)}
+              onOpenUpdatesPage={() => handleNavigate('updates')}
+              onMarkReadAndClose={updateId => {
+                handleAcknowledgeUpdate(updateId);
+                setActiveGuideId(null);
+              }}
+              onCloseGuidelines={() => setActiveGuideId(null)}
+            />
+          )}
           {wizardMode ? (
             <SetupWizard
               state={state}
@@ -1161,7 +1474,33 @@ export default function App() {
                 <DashboardView state={state} onNavigate={handleNavigate} onOpenWizard={() => setWizardMode(true)} />
               )}
               {activeRoute === 'production' && (
-                <ProductionView state={state} updateState={commitState} onNavigate={handleNavigate} showToast={showToast} />
+                <ProductionView
+                  state={state}
+                  updateState={commitState}
+                  onNavigate={handleNavigate}
+                  onOpenMaterialLedger={poolId =>
+                    handleOpenMaterialLedger(poolId, { route: 'production', label: 'Production' })
+                  }
+                  onConfirmAction={opts =>
+                    setConfirmState({
+                      open: true,
+                      title: opts.title,
+                      message: opts.message,
+                      okLabel: opts.okLabel,
+                      onConfirm: () => {
+                        setConfirmState(c => ({ ...c, open: false }));
+                        opts.onConfirm();
+                      }
+                    })
+                  }
+                  initialSubTab={prodSubTab}
+                  preselectedConsumablePoolId={prodConsumablePoolId}
+                  onConsumeNavigationHandled={() => {
+                    setProdSubTab(undefined);
+                    setProdConsumablePoolId('');
+                  }}
+                  showToast={showToast}
+                />
               )}
               {activeRoute === 'finished_goods' && (
                 <FinishedGoodsView
@@ -1188,6 +1527,38 @@ export default function App() {
                   state={state}
                   updateState={commitState}
                   onNavigate={handleNavigate}
+                  onOpenMaterialLedger={poolId =>
+                    handleOpenMaterialLedger(poolId, { route: 'raw_materials', label: 'Raw Material Inventory' })
+                  }
+                  onOpenConsumableAllocation={handleOpenConsumableAllocation}
+                  showToast={showToast}
+                  mode="raw"
+                  onConfirmAction={opts =>
+                    setConfirmState({
+                      open: true,
+                      title: opts.title,
+                      message: opts.message,
+                      okLabel: opts.okLabel,
+                      onConfirm: () => {
+                        setConfirmState(c => ({ ...c, open: false }));
+                        opts.onConfirm();
+                      }
+                    })
+                  }
+                />
+              )}
+              {activeRoute === 'consumable_inventory' && (
+                <ConsumablesInventoryView
+                  state={state}
+                  updateState={commitState}
+                  onNavigate={handleNavigate}
+                  onOpenMaterialLedger={poolId =>
+                    handleOpenMaterialLedger(poolId, {
+                      route: 'consumable_inventory',
+                      label: 'Consumable Items Inventory'
+                    })
+                  }
+                  onOpenConsumableAllocation={handleOpenConsumableAllocation}
                   showToast={showToast}
                   onConfirmAction={opts =>
                     setConfirmState({
@@ -1207,7 +1578,24 @@ export default function App() {
                 <CostPerUnitView state={state} updateState={commitState} onNavigate={handleNavigate} showToast={showToast} />
               )}
               {activeRoute === 'audit' && (
-                <AuditView state={state} updateState={commitState} onNavigate={handleNavigate} showToast={showToast} />
+                <AuditView
+                  state={state}
+                  updateState={commitState}
+                  onNavigate={handleNavigate}
+                  onOpenMaterialLedger={poolId =>
+                    handleOpenMaterialLedger(poolId, { route: 'audit', label: 'Audit & Reconciliation' })
+                  }
+                  showToast={showToast}
+                />
+              )}
+              {activeRoute === 'adjustments' && (
+                <AdjustmentsView
+                  state={state}
+                  setState={commitState}
+                  onNavigate={handleNavigate}
+                  onNotify={showToast}
+                  userEmail={authUser?.email || ''}
+                />
               )}
               {activeRoute === 'sales' && (
                 <SalesView
@@ -1228,6 +1616,25 @@ export default function App() {
               {activeRoute === 'cash_banks' && <CashBanksView state={state} onNotify={showToast} />}
               {activeRoute === 'customers_ledger' && <CustomersLedgerView state={state} onNotify={showToast} />}
               {activeRoute === 'vendors_ledger' && <VendorsLedgerView state={state} onNotify={showToast} />}
+              {activeRoute === 'materials_ledger' && (
+                <MaterialsLedgerView
+                  state={state}
+                  selectedPoolId={selectedMaterialPoolId}
+                  onSelectPoolId={setSelectedMaterialPoolId}
+                  returnLabel={materialLedgerReturn?.label}
+                  onBack={
+                    materialLedgerReturn
+                      ? () => {
+                          const ret = materialLedgerReturn;
+                          setMaterialLedgerReturn(null);
+                          handleNavigate(ret.route, ret.subTab);
+                        }
+                      : undefined
+                  }
+                  onNavigate={handleNavigate}
+                  onNotify={showToast}
+                />
+              )}
               {activeRoute === 'receipts' && <ReceiptsView state={state} setState={commitState} onNotify={showToast} />}
               {activeRoute === 'payments' && <PaymentsView state={state} setState={commitState} onNotify={showToast} />}
               {activeRoute === 'reports' && <ReportsView state={state} onNotify={showToast} />}
@@ -1253,6 +1660,13 @@ export default function App() {
                   onQuickItem={code => setQuickPopupItemCode(code)}
                   onOpenStandardEditor={openStandardEditor}
                   onOpenWizard={() => setWizardMode(true)}
+                  onOpenMaterialLedger={poolId =>
+                    handleOpenMaterialLedger(poolId, {
+                      route: 'configurations',
+                      subTab: 'materials',
+                      label: 'Materials Config'
+                    })
+                  }
                   editingItemCode={editingItemCode}
                   setEditingItemCode={setEditingItemCode}
                 />
@@ -1279,6 +1693,18 @@ export default function App() {
                       }
                     })
                   }
+                />
+              )}
+              {activeRoute === 'updates' && (
+                <UpdatesView
+                  acknowledgedIds={updatesPrefs.acknowledgedIds}
+                  closedGuideIds={updatesPrefs.closedGuideIds}
+                  activeGuideId={activeGuideId}
+                  onAcknowledgeUpdate={handleAcknowledgeUpdate}
+                  onAcknowledgeAll={handleAcknowledgeAllUpdates}
+                  onToggleInlineGuide={handleToggleInlineGuide}
+                  onLaunchScreenGuide={handleLaunchScreenGuide}
+                  onJumpToFeature={handleJumpStep}
                 />
               )}
             </>

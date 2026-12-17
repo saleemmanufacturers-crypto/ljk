@@ -68,6 +68,7 @@ export function getBlankState(): ERPState {
     rawMaterials: [],
     finishedGoods: [],
     productions: [],
+    consumableAllocations: [],
     unitCosts: [],
     purchases: [],
     sales: [],
@@ -82,7 +83,8 @@ export function getBlankState(): ERPState {
     expenses: [],
     payrolls: [],
     receipts: [],
-    payments: []
+    payments: [],
+    adjustments: []
   };
 }
 
@@ -375,6 +377,7 @@ export function getDefaultState(): ERPState {
         notes: 'Morning shift casting run; yield within 6% silver standard'
       }
     ],
+    consumableAllocations: [],
     unitCosts: [
       {
         id: 'CST-001',
@@ -691,7 +694,8 @@ export function getDefaultState(): ERPState {
         reference: 'MBL-99290',
         notes: 'Partial payment against furnace oil bill'
       }
-    ]
+    ],
+    adjustments: []
   };
 }
 
@@ -920,6 +924,83 @@ export function normalizeState(rawState: Partial<ERPState> | null | undefined): 
         notes: a.notes || ''
       }))
       .filter(a => a.name);
+  }
+
+  if (!Array.isArray(rawState?.consumableAllocations)) {
+    merged.consumableAllocations = [];
+  } else {
+    merged.consumableAllocations = rawState.consumableAllocations
+      .map((a, idx) => ({
+        id: String(a.id || `CON-ALLOC-${String(idx + 1).padStart(3, '0')}`),
+        entryDate: String(a.entryDate || a.periodTo || new Date().toISOString().slice(0, 10)),
+        periodFrom: String(a.periodFrom || ''),
+        periodTo: String(a.periodTo || ''),
+        poolId: String(a.poolId || ''),
+        poolName: String(a.poolName || '').trim(),
+        materialId: a.materialId ? String(a.materialId) : undefined,
+        unit: String(a.unit || 'Ltr'),
+        qtyConsumed: Math.max(0, Number(a.qtyConsumed) || 0),
+        unitRate: Math.max(0, Number(a.unitRate) || 0),
+        totalCost: Math.max(0, Number(a.totalCost) || 0),
+        standardIdFilter: String(a.standardIdFilter || 'All'),
+        allocationBasis: (
+          a.allocationBasis === 'Raw Melted Weight (kg)' ? 'Raw Melted Weight (kg)' : 'Finished Weight (kg)'
+        ) as ERPState['consumableAllocations'][number]['allocationBasis'],
+        totalBasisWeightKg: Math.max(0, Number(a.totalBasisWeightKg) || 0),
+        actualRatePerKg: Math.max(0, Number(a.actualRatePerKg) || 0),
+        stdTargetPerKg:
+          a.stdTargetPerKg !== undefined && a.stdTargetPerKg !== null && Number.isFinite(Number(a.stdTargetPerKg))
+            ? Number(a.stdTargetPerKg)
+            : undefined,
+        efficiencyVariancePct:
+          a.efficiencyVariancePct !== undefined &&
+          a.efficiencyVariancePct !== null &&
+          Number.isFinite(Number(a.efficiencyVariancePct))
+            ? Number(a.efficiencyVariancePct)
+            : undefined,
+        batchAllocations: Array.isArray(a.batchAllocations)
+          ? a.batchAllocations.map(b => ({
+              batchId: String(b.batchId || ''),
+              date: String(b.date || ''),
+              itemCode: String(b.itemCode || ''),
+              itemName: String(b.itemName || ''),
+              qtyProduced: Number(b.qtyProduced) || 0,
+              basisWeightKg: Number(b.basisWeightKg) || 0,
+              sharePct: Number(b.sharePct) || 0,
+              allocatedQty: Number(b.allocatedQty) || 0,
+              allocatedCost: Number(b.allocatedCost) || 0
+            }))
+          : [],
+        notes: String(a.notes || '')
+      }))
+      .filter(a => a.poolId || a.poolName);
+  }
+
+  if (!Array.isArray(rawState?.adjustments)) {
+    merged.adjustments = [];
+  } else {
+    merged.adjustments = rawState.adjustments
+      .map((adj, idx) => ({
+        id: String(adj.id || `ADJ-${String(idx + 1).padStart(3, '0')}`),
+        date: String(adj.date || new Date().toISOString().slice(0, 10)),
+        timestamp: String(adj.timestamp || ''),
+        entryKind: (adj.entryKind || 'Raw Material Adjustment') as ERPState['adjustments'][number]['entryKind'],
+        targetModule: String(adj.targetModule || ''),
+        targetRef: String(adj.targetRef || ''),
+        targetLabel: String(adj.targetLabel || ''),
+        direction: (
+          adj.direction === 'Increase (+)' || adj.direction === 'Decrease (-)' || adj.direction === 'Deleted / Reversed'
+            ? adj.direction
+            : 'Increase (+)'
+        ) as ERPState['adjustments'][number]['direction'],
+        qtyDelta: Number(adj.qtyDelta) || 0,
+        unit: String(adj.unit || ''),
+        amountDelta: Number(adj.amountDelta) || 0,
+        reason: String(adj.reason || ''),
+        snapshotSummary: String(adj.snapshotSummary || ''),
+        postedBy: String(adj.postedBy || 'Operator')
+      }))
+      .filter(adj => adj.targetModule || adj.targetRef || adj.reason);
   }
 
   return merged;

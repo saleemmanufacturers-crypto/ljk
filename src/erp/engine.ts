@@ -1,11 +1,16 @@
 import type {
   AccountMaster,
+  ConsumableAllocationBasis,
+  ConsumableAllocationRecord,
+  ConsumableBatchAllocationShare,
   CustomerMaster,
   EmployeeMaster,
   ERPState,
   ItemMaster,
   MaterialMaster,
   MaterialStandard,
+  PayrollRecord,
+  ProductionBatch,
   ProductionConsumableUsage,
   RawMaterialPool,
   StandardConsumableNorm,
@@ -141,6 +146,7 @@ export interface ConsumableMetricRow {
   batchOnlyRate: number;
   liveRate: number;
   batchTotal: number;
+  periodAllocatedTotal?: number;
   recAdjustment: number;
   actualTotal: number;
   variancePct: number;
@@ -165,6 +171,43 @@ export function computeLiveConsumableMetrics(state: ERPState, stdId: string | nu
   const batchLubeOil = matchingProductions.reduce((s, p) => s + (Number(p.lubeOilUsed) || 0), 0);
   const batchCruciblePcs = matchingProductions.reduce((s, p) => s + (Number(p.crucibleUsedPcs) || 0), 0);
 
+  const matchingBatchIds = new Set(matchingProductions.map(p => p.id));
+  const sumAllocatedConsumption = (nameSubs: string[], poolIds: string[]) => {
+    let sum = 0;
+    for (const alloc of state.consumableAllocations || []) {
+      const pool = state.rawMaterials.find(rm => rm.id === alloc.poolId);
+      const lowerName = (alloc.poolName || pool?.name || '').toLowerCase();
+      const matchesMat =
+        poolIds.includes(alloc.poolId) || nameSubs.some(sub => lowerName.includes(sub));
+      if (!matchesMat) continue;
+
+      if (Array.isArray(alloc.batchAllocations) && alloc.batchAllocations.length > 0) {
+        for (const share of alloc.batchAllocations) {
+          if (matchingBatchIds.has(share.batchId)) {
+            sum += Number(share.allocatedQty) || 0;
+          }
+        }
+      } else {
+        const filterStd = alloc.standardIdFilter;
+        const matchesStd =
+          filterStd && filterStd !== 'All'
+            ? filterStd === std.id
+            : pool?.standardId
+              ? pool.standardId === std.id
+              : std.id === defaultStd.id || state.standards.length === 1;
+        if (matchesStd) sum += Number(alloc.qtyConsumed) || 0;
+      }
+    }
+    return sum;
+  };
+
+  const allocFurnaceOil = sumAllocatedConsumption(['furnace oil'], ['RM-006']);
+  const allocLubeOil = sumAllocatedConsumption(
+    ['lubrication oil', 'lube oil', 'drawing oil'],
+    ['RM-007']
+  );
+  const allocCrucible = sumAllocatedConsumption(['crucible'], ['RM-008']);
+
   const recs = state.reconciliations || [];
   const sumExtraConsumption = (matId: string, nameSubs: string[]) => {
     return recs
@@ -183,19 +226,26 @@ export function computeLiveConsumableMetrics(state: ERPState, stdId: string | nu
   const recExtraLubeOil = sumExtraConsumption('RM-007', ['lubrication oil', 'lube oil', 'drawing oil']);
   const recExtraCrucible = sumExtraConsumption('RM-008', ['crucible']);
 
-  const actualFurnaceOil = Math.max(0, batchFurnaceOil + recExtraFurnaceOil);
-  const actualLubeOil = Math.max(0, batchLubeOil + recExtraLubeOil);
-  const actualCruciblePcs = Math.max(0, batchCruciblePcs + recExtraCrucible);
+  const combinedBatchAndAllocFurnace = batchFurnaceOil + allocFurnaceOil;
+  const combinedBatchAndAllocLube = batchLubeOil + allocLubeOil;
+  const combinedBatchAndAllocCrucible = batchCruciblePcs + allocCrucible;
 
-  const furnaceBatchRate = totalMeltedKg > 0 ? (batchFurnaceOil / totalMeltedKg) * basisKg : Number(std.furnaceOilLtr);
+  const actualFurnaceOil = Math.max(0, combinedBatchAndAllocFurnace + recExtraFurnaceOil);
+  const actualLubeOil = Math.max(0, combinedBatchAndAllocLube + recExtraLubeOil);
+  const actualCruciblePcs = Math.max(0, combinedBatchAndAllocCrucible + recExtraCrucible);
+
+  const furnaceBatchRate =
+    totalMeltedKg > 0 ? (combinedBatchAndAllocFurnace / totalMeltedKg) * basisKg : Number(std.furnaceOilLtr);
   const furnaceLiveRate = totalMeltedKg > 0 ? (actualFurnaceOil / totalMeltedKg) * basisKg : Number(std.furnaceOilLtr);
 
-  const lubeBatchRate = totalMeltedKg > 0 ? (batchLubeOil / totalMeltedKg) * basisKg : Number(std.lubeOilLtr);
+  const lubeBatchRate =
+    totalMeltedKg > 0 ? (combinedBatchAndAllocLube / totalMeltedKg) * basisKg : Number(std.lubeOilLtr);
   const lubeLiveRate = totalMeltedKg > 0 ? (actualLubeOil / totalMeltedKg) * basisKg : Number(std.lubeOilLtr);
 
   const crucibleDefaultLifeKg = Number(std.crucibleLifeKg) || 0;
   const crucibleDefaultPotsPerBasis = crucibleDefaultLifeKg > 0 ? basisKg / crucibleDefaultLifeKg : 0;
-  const crucibleBatchLifeKg = batchCruciblePcs > 0 ? totalMeltedKg / batchCruciblePcs : crucibleDefaultLifeKg;
+  const crucibleBatchLifeKg =
+    combinedBatchAndAllocCrucible > 0 ? totalMeltedKg / combinedBatchAndAllocCrucible : crucibleDefaultLifeKg;
   const crucibleLiveLifeKg = actualCruciblePcs > 0 ? totalMeltedKg / actualCruciblePcs : crucibleDefaultLifeKg;
   const crucibleLivePotsPerBasis =
     totalMeltedKg > 0 ? (actualCruciblePcs / totalMeltedKg) * basisKg : crucibleDefaultPotsPerBasis;
@@ -214,7 +264,8 @@ export function computeLiveConsumableMetrics(state: ERPState, stdId: string | nu
     defaultRate: Number(std.furnaceOilLtr),
     batchOnlyRate: Number(furnaceBatchRate.toFixed(2)),
     liveRate: Number(furnaceLiveRate.toFixed(2)),
-    batchTotal: Number(batchFurnaceOil.toFixed(2)),
+    batchTotal: Number(combinedBatchAndAllocFurnace.toFixed(2)),
+    periodAllocatedTotal: Number(allocFurnaceOil.toFixed(2)),
     recAdjustment: Number(recExtraFurnaceOil.toFixed(2)),
     actualTotal: Number(actualFurnaceOil.toFixed(2)),
     variancePct: Number(calcPctDiff(furnaceLiveRate, Number(std.furnaceOilLtr)).toFixed(1)),
@@ -230,7 +281,8 @@ export function computeLiveConsumableMetrics(state: ERPState, stdId: string | nu
     defaultRate: Number(std.lubeOilLtr),
     batchOnlyRate: Number(lubeBatchRate.toFixed(2)),
     liveRate: Number(lubeLiveRate.toFixed(2)),
-    batchTotal: Number(batchLubeOil.toFixed(2)),
+    batchTotal: Number(combinedBatchAndAllocLube.toFixed(2)),
+    periodAllocatedTotal: Number(allocLubeOil.toFixed(2)),
     recAdjustment: Number(recExtraLubeOil.toFixed(2)),
     actualTotal: Number(actualLubeOil.toFixed(2)),
     variancePct: Number(calcPctDiff(lubeLiveRate, Number(std.lubeOilLtr)).toFixed(1)),
@@ -248,7 +300,8 @@ export function computeLiveConsumableMetrics(state: ERPState, stdId: string | nu
     liveRate: Math.round(crucibleLiveLifeKg),
     defaultPotsPerBasis: Number(crucibleDefaultPotsPerBasis.toFixed(3)),
     livePotsPerBasis: Number(crucibleLivePotsPerBasis.toFixed(3)),
-    batchTotal: Number(batchCruciblePcs.toFixed(3)),
+    batchTotal: Number(combinedBatchAndAllocCrucible.toFixed(3)),
+    periodAllocatedTotal: Number(allocCrucible.toFixed(3)),
     recAdjustment: Number(recExtraCrucible.toFixed(3)),
     actualTotal: Number(actualCruciblePcs.toFixed(3)),
     variancePct: Number(calcPctDiff(crucibleDefaultLifeKg, crucibleLiveLifeKg).toFixed(1)),
@@ -303,6 +356,11 @@ export function computeFinancials(state: ERPState) {
     state.payrolls.forEach(pay => {
       if (pay.paymentStatus === 'Paid' && pay.accountId === acc.id) balance -= Number(pay.netPayable) || 0;
     });
+    (state.adjustments || []).forEach(adj => {
+      if (adj.targetModule === 'Cash & Banks' && adj.targetRef === acc.id) {
+        balance += Number(adj.amountDelta) || 0;
+      }
+    });
     return { ...acc, balance };
   });
 
@@ -312,6 +370,7 @@ export function computeFinancials(state: ERPState) {
     let billed = 0;
     let returns = 0;
     let received = 0;
+    let adjusted = 0;
     state.sales.forEach(s => {
       if (s.customerName === c.name) {
         const amt = Number(s.totalAmount) || 0;
@@ -327,14 +386,20 @@ export function computeFinancials(state: ERPState) {
     state.receipts.forEach(r => {
       if (r.customerName === c.name) received += Number(r.amount) || 0;
     });
-    const closing = (Number(c.openingBalance) || 0) + billed - returns - received;
-    return { ...c, billed, returns, received, closing };
+    (state.adjustments || []).forEach(adj => {
+      if (adj.targetModule === 'Customers' && adj.targetRef === c.name) {
+        adjusted += Number(adj.amountDelta) || 0;
+      }
+    });
+    const closing = (Number(c.openingBalance) || 0) + billed - returns - received + adjusted;
+    return { ...c, billed, returns, received, adjusted, closing };
   });
   const totalReceivables = customerBalances.reduce((s, c) => s + c.closing, 0);
 
   const vendorBalances = state.vendors.map(v => {
     let purchasedCredit = 0;
     let paid = 0;
+    let adjusted = 0;
     state.purchases.forEach(p => {
       if (
         p.ownershipType === 'Own Material' &&
@@ -347,8 +412,13 @@ export function computeFinancials(state: ERPState) {
     state.payments.forEach(pmt => {
       if (pmt.vendorName === v.name) paid += Number(pmt.amount) || 0;
     });
-    const closing = (Number(v.openingBalance) || 0) + purchasedCredit - paid;
-    return { ...v, purchasedCredit, paid, closing };
+    (state.adjustments || []).forEach(adj => {
+      if (adj.targetModule === 'Vendors' && adj.targetRef === v.name) {
+        adjusted += Number(adj.amountDelta) || 0;
+      }
+    });
+    const closing = (Number(v.openingBalance) || 0) + purchasedCredit - paid + adjusted;
+    return { ...v, purchasedCredit, paid, adjusted, closing };
   });
   const totalPayables = vendorBalances.reduce((s, v) => s + v.closing, 0);
 
@@ -389,7 +459,7 @@ export function computeFinancials(state: ERPState) {
     return matched ? Number(matched.avgRate) || fallback : fallback;
   };
 
-  const productionConsumablesCost = state.productions.reduce((sum, p) => {
+  const batchConsumablesCost = state.productions.reduce((sum, p) => {
     if (Array.isArray(p.linkedConsumablesUsed) && p.linkedConsumablesUsed.length > 0) {
       return (
         sum +
@@ -432,9 +502,19 @@ export function computeFinancials(state: ERPState) {
     );
   }, 0);
 
-  const consumptionVarianceCost = (state.reconciliations || []).reduce((sum, r) => {
-    return sum + (-Number(r.varianceQty) || 0) * (Number(r.rate) || 0);
-  }, 0);
+  const periodAllocatedConsumablesCost = (state.consumableAllocations || []).reduce(
+    (sum, a) => sum + (Number(a.totalCost) || 0),
+    0
+  );
+  const productionConsumablesCost = batchConsumablesCost + periodAllocatedConsumablesCost;
+
+  const consumptionVarianceCost =
+    (state.reconciliations || []).reduce((sum, r) => {
+      return sum + (-Number(r.varianceQty) || 0) * (Number(r.rate) || 0);
+    }, 0) +
+    (state.adjustments || [])
+      .filter(adj => adj.entryKind === 'Raw Material Adjustment')
+      .reduce((sum, adj) => sum + (-Number(adj.amountDelta) || 0), 0);
 
   const ownMetalConsumedCost = state.productions
     .filter(p => p.ownershipType === 'Own Material')
@@ -772,17 +852,12 @@ export function getMaterialUsageSummary(state: ERPState, mat?: MaterialMaster | 
     };
   }
   const matNameLower = String(mat.name || '').trim().toLowerCase();
-  const linkedStandards = (state.standards || []).filter(
-    s =>
-      s.materialId === mat.id ||
-      String(s.material || '').trim().toLowerCase() === matNameLower ||
-      (Array.isArray(s.linkedConsumables) &&
-        s.linkedConsumables.some(
-          c =>
-            c.consumableId === mat.id ||
-            String(c.consumableName || '').trim().toLowerCase() === matNameLower
-        ))
-  );
+  const linkedStandards =
+    mat.kind === 'Consumable'
+      ? []
+      : (state.standards || []).filter(
+          s => s.materialId === mat.id || String(s.material || '').trim().toLowerCase() === matNameLower
+        );
   const linkedStdIds = new Set(linkedStandards.map(s => s.id));
   const linkedRawMaterials = (state.rawMaterials || []).filter(
     r =>
@@ -845,9 +920,17 @@ export function getMaterialUsageSummary(state: ERPState, mat?: MaterialMaster | 
       (r.materialId && linkedRmIds.has(r.materialId)) ||
       String(r.standardMaterial || '').trim().toLowerCase() === matNameLower
   ).length;
+  const allocCount = (state.consumableAllocations || []).filter(
+    a =>
+      (a.materialId && a.materialId === mat.id) ||
+      (a.poolId && linkedRmIds.has(a.poolId)) ||
+      linkedRmNames.has(String(a.poolName || '').trim().toLowerCase()) ||
+      String(a.poolName || '').trim().toLowerCase() === matNameLower
+  ).length;
 
   const breakdown: string[] = [];
   if (prodCount > 0) breakdown.push(`${prodCount} production batch(es)`);
+  if (allocCount > 0) breakdown.push(`${allocCount} consumable allocation(s)`);
   if (purchaseCount > 0) breakdown.push(`${purchaseCount} purchase(s)`);
   if (linkedRawMaterials.length > 0) breakdown.push(`${linkedRawMaterials.length} stock pool(s)`);
   if (linkedItems.length > 0) breakdown.push(`${linkedItems.length} item(s)`);
@@ -859,6 +942,7 @@ export function getMaterialUsageSummary(state: ERPState, mat?: MaterialMaster | 
 
   const postedEntriesCount =
     prodCount +
+    allocCount +
     purchaseCount +
     linkedRawMaterials.length +
     linkedItems.length +
@@ -872,6 +956,7 @@ export function getMaterialUsageSummary(state: ERPState, mat?: MaterialMaster | 
     rawMaterialCount: linkedRawMaterials.length,
     itemsCount: linkedItems.length,
     prodCount,
+    allocCount,
     purchaseCount,
     fgCount,
     saleCount,
@@ -1030,16 +1115,18 @@ export function getRawMaterialUsageSummary(state: ERPState, rm?: RawMaterialPool
   const id = rm.id;
   const itemCount = (state.items || []).filter(it => it.linkedRawMaterialId === id).length;
   const prodCount = (state.productions || []).filter(p => p.rawMaterialId === id).length;
+  const allocCount = (state.consumableAllocations || []).filter(a => a.poolId === id).length;
   const purchaseCount = (state.purchases || []).filter(p => p.rawMaterialId === id).length;
   const recCount = (state.reconciliations || []).filter(r => r.materialId === id).length;
 
   const breakdown: string[] = [];
   if (itemCount > 0) breakdown.push(`${itemCount} item(s)`);
   if (prodCount > 0) breakdown.push(`${prodCount} production batch(es)`);
+  if (allocCount > 0) breakdown.push(`${allocCount} consumable allocation(s)`);
   if (purchaseCount > 0) breakdown.push(`${purchaseCount} purchase(s)`);
   if (recCount > 0) breakdown.push(`${recCount} reconciliation(s)`);
 
-  return { totalEntries: itemCount + prodCount + purchaseCount + recCount, breakdown };
+  return { totalEntries: itemCount + prodCount + allocCount + purchaseCount + recCount, breakdown };
 }
 
 export function getRawMaterialMasters(state: ERPState): MaterialMaster[] {
@@ -1385,5 +1472,893 @@ export function getStockPoolCatalogOptions(state: ERPState): StockPoolCatalogOpt
 
   return options;
 }
+
+export function getPoolSuggestedPeriodStart(state: ERPState, poolId: string): string {
+  const pool = (state.rawMaterials || []).find(r => r.id === poolId);
+  if (!pool) return '';
+
+  const poolLower = (pool.name || '').trim().toLowerCase();
+  const priorAllocs = (state.consumableAllocations || [])
+    .filter(a => a.poolId === poolId && a.periodTo)
+    .sort((a, b) => b.periodTo.localeCompare(a.periodTo));
+
+  const purchases = (state.purchases || [])
+    .filter(
+      p =>
+        p.category !== 'Trading Item' &&
+        Boolean(p.date) &&
+        (p.rawMaterialId === poolId ||
+          ((p.materialName || '').trim().toLowerCase() === poolLower && p.ownershipType === pool.ownershipType))
+    )
+    .sort((a, b) => a.date.localeCompare(b.date));
+
+  if (priorAllocs.length > 0) {
+    const lastPeriodTo = priorAllocs[0].periodTo;
+    const nextPurchase = purchases.find(p => p.date >= lastPeriodTo);
+    return nextPurchase ? nextPurchase.date : lastPeriodTo;
+  }
+
+  if (purchases.length > 0) {
+    return purchases[0].date;
+  }
+
+  return pool.openingDate || '';
+}
+
+function findConsumableStdTargetPerKg(
+  state: ERPState,
+  pool: RawMaterialPool,
+  standardIdFilter: string,
+  allocationBasis: ConsumableAllocationBasis
+): number {
+  const std =
+    standardIdFilter && standardIdFilter !== 'All'
+      ? getStandardById(state, standardIdFilter)
+      : pool.standardId
+        ? getStandardById(state, pool.standardId)
+        : getDefaultStandard(state);
+
+  const basisKg = Number(std.batchBasisKg) || 1000;
+  const wastagePct = Number(std.wastagePct) || 0;
+  const poolNameLower = (pool.name || '').trim().toLowerCase();
+
+  let perRawKg = 0;
+  if (Array.isArray(std.linkedConsumables) && std.linkedConsumables.length > 0) {
+    const matchedNorm = std.linkedConsumables.find(
+      c =>
+        (c.poolId && c.poolId === pool.id) ||
+        (c.consumableId && pool.materialId && c.consumableId === pool.materialId) ||
+        String(c.consumableName || '').trim().toLowerCase() === poolNameLower
+    );
+    if (matchedNorm) {
+      perRawKg =
+        matchedNorm.rateType === 'life_kg'
+          ? matchedNorm.rateValue > 0
+            ? 1 / matchedNorm.rateValue
+            : 0
+          : basisKg > 0
+            ? Number(matchedNorm.rateValue) / basisKg
+            : 0;
+    }
+  }
+
+  if (perRawKg <= 0) {
+    if (pool.id === 'RM-006' || poolNameLower.includes('furnace oil') || poolNameLower.includes('fuel oil')) {
+      perRawKg = basisKg > 0 ? (Number(std.furnaceOilLtr) || 0) / basisKg : 0;
+    } else if (
+      pool.id === 'RM-007' ||
+      poolNameLower.includes('lubrication oil') ||
+      poolNameLower.includes('lube oil') ||
+      poolNameLower.includes('drawing oil') ||
+      poolNameLower.includes('coolant')
+    ) {
+      perRawKg = basisKg > 0 ? (Number(std.lubeOilLtr) || 0) / basisKg : 0;
+    } else if (pool.id === 'RM-008' || poolNameLower.includes('crucible')) {
+      perRawKg = Number(std.crucibleLifeKg) > 0 ? 1 / Number(std.crucibleLifeKg) : 0;
+    }
+  }
+
+  if (perRawKg <= 0) return 0;
+  if (allocationBasis === 'Finished Weight (kg)' && wastagePct > 0 && wastagePct < 99) {
+    return Number((perRawKg / (1 - wastagePct / 100)).toFixed(5));
+  }
+  return Number(perRawKg.toFixed(5));
+}
+
+export interface PreviewConsumableAllocationInput {
+  poolId: string;
+  qtyConsumed: number;
+  periodFrom: string;
+  periodTo: string;
+  standardIdFilter?: string;
+  allocationBasis?: ConsumableAllocationBasis;
+  ignorePoolStockCheck?: boolean;
+  stockBonusQty?: number;
+}
+
+export interface PreviewConsumableAllocationResult {
+  ok: boolean;
+  error?: string;
+  pool: RawMaterialPool | null;
+  matchingBatches: ProductionBatch[];
+  totalBasisWeightKg: number;
+  unitRate: number;
+  totalCost: number;
+  actualRatePerKg: number;
+  stdTargetPerKg: number;
+  efficiencyVariancePct: number;
+  batchAllocations: ConsumableBatchAllocationShare[];
+}
+
+export function previewConsumableAllocation(
+  state: ERPState,
+  input: PreviewConsumableAllocationInput
+): PreviewConsumableAllocationResult {
+  const pool = (state.rawMaterials || []).find(r => r.id === input.poolId) || null;
+  const standardIdFilter = input.standardIdFilter || 'All';
+  const allocationBasis: ConsumableAllocationBasis = input.allocationBasis || 'Finished Weight (kg)';
+
+  const emptyResult = (error: string): PreviewConsumableAllocationResult => ({
+    ok: false,
+    error,
+    pool,
+    matchingBatches: [],
+    totalBasisWeightKg: 0,
+    unitRate: pool ? Number(pool.avgRate) || 0 : 0,
+    totalCost: 0,
+    actualRatePerKg: 0,
+    stdTargetPerKg: 0,
+    efficiencyVariancePct: 0,
+    batchAllocations: []
+  });
+
+  if (!pool) return emptyResult('Please select a valid Consumable Inventory Pool.');
+
+  const qtyConsumed = Number(input.qtyConsumed);
+  if (!Number.isFinite(qtyConsumed) || qtyConsumed <= 0) {
+    return emptyResult('Consumed Quantity must be greater than 0.');
+  }
+
+  if (!input.periodFrom || !input.periodTo) {
+    return emptyResult('Please specify both Period Start and Period End dates.');
+  }
+  if (input.periodFrom > input.periodTo) {
+    return emptyResult('Period Start date cannot be after Period End date.');
+  }
+
+  const availableQty = (Number(pool.qty) || 0) + (Number(input.stockBonusQty) || 0);
+  if (!input.ignorePoolStockCheck && qtyConsumed > availableQty + 0.0005) {
+    return emptyResult(
+      `Consumed qty (${fmtNum(qtyConsumed, 2)} ${pool.unit}) exceeds available ${pool.name} stock (${fmtNum(availableQty, 2)} ${pool.unit}).`
+    );
+  }
+
+  const defaultStdId = getDefaultStandard(state).id;
+  const matchingBatches = (state.productions || [])
+    .filter(p => matchesDateRange(p.date, input.periodFrom, input.periodTo))
+    .filter(p => {
+      if (!standardIdFilter || standardIdFilter === 'All') return true;
+      const pStdId = p.standardId || defaultStdId;
+      return pStdId === standardIdFilter;
+    })
+    .sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id));
+
+  if (matchingBatches.length === 0) {
+    return emptyResult('No production batches found in the selected period and material standard filter.');
+  }
+
+  const batchWeights = matchingBatches.map(p =>
+    allocationBasis === 'Raw Melted Weight (kg)'
+      ? Math.max(0, Number(p.rawUsedKg) || 0)
+      : Math.max(0, Number(p.finishedWeightKg) || 0)
+  );
+  const totalBasisWeightKg = Number(batchWeights.reduce((s, w) => s + w, 0).toFixed(4));
+  if (totalBasisWeightKg <= 0) {
+    return emptyResult(`Matched production batches have 0 total ${allocationBasis}.`);
+  }
+
+  const unitRate = Number(pool.avgRate) || 0;
+  const totalCost = Number((qtyConsumed * unitRate).toFixed(2));
+
+  // Proportional allocation with exact conservation on largest-weight batch
+  let largestIdx = 0;
+  for (let i = 1; i < batchWeights.length; i++) {
+    if (batchWeights[i] > batchWeights[largestIdx]) largestIdx = i;
+  }
+
+  const draftShares: ConsumableBatchAllocationShare[] = matchingBatches.map((b, idx) => {
+    const wt = batchWeights[idx];
+    const ratio = wt / totalBasisWeightKg;
+    return {
+      batchId: b.id,
+      date: b.date,
+      itemCode: b.itemCode,
+      itemName: b.itemName,
+      qtyProduced: Number(b.qtyProduced) || 0,
+      basisWeightKg: Number(wt.toFixed(3)),
+      sharePct: Number((ratio * 100).toFixed(2)),
+      allocatedQty: Number((qtyConsumed * ratio).toFixed(3)),
+      allocatedCost: Number((totalCost * ratio).toFixed(2))
+    };
+  });
+
+  const sumOtherQty = draftShares.reduce((s, x, i) => (i === largestIdx ? s : s + x.allocatedQty), 0);
+  const sumOtherCost = draftShares.reduce((s, x, i) => (i === largestIdx ? s : s + x.allocatedCost), 0);
+  const sumOtherPct = draftShares.reduce((s, x, i) => (i === largestIdx ? s : s + x.sharePct), 0);
+  draftShares[largestIdx] = {
+    ...draftShares[largestIdx],
+    allocatedQty: Number(Math.max(0, qtyConsumed - sumOtherQty).toFixed(3)),
+    allocatedCost: Number(Math.max(0, totalCost - sumOtherCost).toFixed(2)),
+    sharePct: Number(Math.max(0, 100 - sumOtherPct).toFixed(2))
+  };
+
+  const actualRatePerKg = Number((qtyConsumed / totalBasisWeightKg).toFixed(5));
+  const stdTargetPerKg = findConsumableStdTargetPerKg(state, pool, standardIdFilter, allocationBasis);
+  const efficiencyVariancePct =
+    stdTargetPerKg > 0 ? Number((((actualRatePerKg - stdTargetPerKg) / stdTargetPerKg) * 100).toFixed(1)) : 0;
+
+  return {
+    ok: true,
+    pool,
+    matchingBatches,
+    totalBasisWeightKg,
+    unitRate,
+    totalCost,
+    actualRatePerKg,
+    stdTargetPerKg,
+    efficiencyVariancePct,
+    batchAllocations: draftShares
+  };
+}
+
+export interface BatchAllocatedConsumableSummary {
+  totalCostRs: number;
+  totalQtySummary: string;
+  items: Array<{
+    allocationId: string;
+    poolId: string;
+    poolName: string;
+    unit: string;
+    periodFrom: string;
+    periodTo: string;
+    allocatedQty: number;
+    allocatedCost: number;
+    basis: ConsumableAllocationBasis;
+  }>;
+}
+
+export function computeConsumableAllocations(state: ERPState) {
+  const byAllocationId: Record<string, ConsumableAllocationRecord> = {};
+  const byBatchId: Record<string, BatchAllocatedConsumableSummary> = {};
+
+  for (const p of state.productions || []) {
+    byBatchId[p.id] = { totalCostRs: 0, totalQtySummary: '', items: [] };
+  }
+
+  for (const alloc of state.consumableAllocations || []) {
+    byAllocationId[alloc.id] = alloc;
+    for (const share of alloc.batchAllocations || []) {
+      if (!byBatchId[share.batchId]) {
+        byBatchId[share.batchId] = { totalCostRs: 0, totalQtySummary: '', items: [] };
+      }
+      byBatchId[share.batchId].totalCostRs = Number(
+        (byBatchId[share.batchId].totalCostRs + (Number(share.allocatedCost) || 0)).toFixed(2)
+      );
+      byBatchId[share.batchId].items.push({
+        allocationId: alloc.id,
+        poolId: alloc.poolId,
+        poolName: alloc.poolName,
+        unit: alloc.unit,
+        periodFrom: alloc.periodFrom,
+        periodTo: alloc.periodTo,
+        allocatedQty: Number(share.allocatedQty) || 0,
+        allocatedCost: Number(share.allocatedCost) || 0,
+        basis: alloc.allocationBasis
+      });
+    }
+  }
+
+  for (const batchId of Object.keys(byBatchId)) {
+    const items = byBatchId[batchId].items;
+    if (items.length === 0) continue;
+    const grouped = new Map<string, { label: string; unit: string; qty: number }>();
+    for (const it of items) {
+      const key = `${it.poolId}__${it.unit}`;
+      const existing = grouped.get(key);
+      if (existing) {
+        existing.qty += it.allocatedQty;
+      } else {
+        grouped.set(key, { label: it.poolName, unit: it.unit, qty: it.allocatedQty });
+      }
+    }
+    byBatchId[batchId].totalQtySummary = Array.from(grouped.values())
+      .map(g => `${g.label} ${fmtNum(g.qty, 2)} ${g.unit}`)
+      .join(' · ');
+  }
+
+  return { byAllocationId, byBatchId };
+}
+
+export type MaterialLedgerSourceType =
+  | 'Purchase / Inward'
+  | 'Production Consumption'
+  | 'Consumable Allocation'
+  | 'Consumable Usage'
+  | 'Audit Adjustment'
+  | 'Physical Reconciliation'
+  | 'Stock Adjustment';
+
+export interface MaterialLedgerEntry {
+  id: string;
+  date: string;
+  sortOrder: number;
+  ref: string;
+  sourceType: MaterialLedgerSourceType;
+  partyOrVendor: string;
+  details: string;
+  notes: string;
+  inQty: number;
+  outQty: number;
+  netQty: number;
+  runningBalance: number;
+  unit: string;
+  unitCost: number;
+  totalValue: number;
+  relatedAuditId?: string;
+  relatedSaleRef?: string;
+  relatedBatchId?: string;
+}
+
+export interface MaterialPoolLedger {
+  pool: RawMaterialPool;
+  isConsumable: boolean;
+  openingDate: string;
+  openingQty: number;
+  purchaseInQty: number;
+  prodOutQty: number;
+  consumableOutQty: number;
+  auditInQty: number;
+  auditOutQty: number;
+  auditNetQty: number;
+  recInQty: number;
+  recOutQty: number;
+  recNetQty: number;
+  adjInQty: number;
+  adjOutQty: number;
+  adjNetQty: number;
+  totalInQty: number;
+  totalOutQty: number;
+  closingQty: number;
+  avgRate: number;
+  bookValue: number;
+  entries: MaterialLedgerEntry[];
+}
+
+export function computeMaterialLedgers(state: ERPState): MaterialPoolLedger[] {
+  const pools = state.rawMaterials || [];
+  const rawEntriesByPool = new Map<string, Omit<MaterialLedgerEntry, 'runningBalance'>[]>();
+  for (const rm of pools) {
+    rawEntriesByPool.set(rm.id, []);
+  }
+
+  const pushEntry = (poolId: string, entry: Omit<MaterialLedgerEntry, 'runningBalance'>) => {
+    const bucket = rawEntriesByPool.get(poolId);
+    if (!bucket) return;
+    bucket.push(entry);
+  };
+
+  // 1. Purchases & Party Metal Inward
+  for (const p of state.purchases || []) {
+    if (p.category === 'Trading Item') continue;
+    const qty = Number(p.qty) || 0;
+    if (qty <= 0) continue;
+    const matchedPool =
+      (p.rawMaterialId ? pools.find(r => r.id === p.rawMaterialId) : undefined) ||
+      pools.find(
+        r =>
+          r.name.toLowerCase() === (p.materialName || '').toLowerCase() &&
+          r.ownershipType === p.ownershipType &&
+          (p.ownershipType === 'Own Material' || r.partyName === p.vendorOrParty)
+      );
+    if (!matchedPool) continue;
+
+    pushEntry(matchedPool.id, {
+      id: `PUR-${p.id}`,
+      date: p.date || '',
+      sortOrder: 1,
+      ref: p.id,
+      sourceType: 'Purchase / Inward',
+      partyOrVendor: p.vendorOrParty || matchedPool.partyName,
+      details:
+        p.ownershipType === 'Party Material'
+          ? `Party Metal Inward (${p.vendorOrParty}) · ${p.materialName}`
+          : `Vendor Purchase (${p.vendorOrParty}) · ${p.materialName}`,
+      notes: p.notes || '',
+      inQty: Number(qty.toFixed(3)),
+      outQty: 0,
+      netQty: Number(qty.toFixed(3)),
+      unit: matchedPool.unit || p.unit || 'KG',
+      unitCost: Number(p.rate) || 0,
+      totalValue: Number(p.totalAmount) || 0
+    });
+  }
+
+  // 2. Production Batches (Base Material & Linked Consumables)
+  const findLegacyConsumablePool = (stdId: string | undefined, predicate: (r: RawMaterialPool) => boolean) =>
+    (stdId ? pools.find(r => r.standardId === stdId && predicate(r)) : undefined) || pools.find(r => predicate(r));
+
+  for (const prod of state.productions || []) {
+    const basePool =
+      (prod.rawMaterialId ? pools.find(r => r.id === prod.rawMaterialId) : undefined) ||
+      pools.find(
+        r =>
+          r.name === prod.rawMaterialName &&
+          r.ownershipType === prod.ownershipType &&
+          r.partyName === prod.partyName
+      );
+
+    const rawUsed = Number(prod.rawUsedKg) || 0;
+    if (basePool && rawUsed > 0) {
+      pushEntry(basePool.id, {
+        id: `PRD-BASE-${prod.id}`,
+        date: prod.date || '',
+        sortOrder: 2,
+        ref: prod.id,
+        sourceType: 'Production Consumption',
+        partyOrVendor: prod.partyName || basePool.partyName,
+        details: `Batch Melt / Draw: ${prod.itemName} (${fmtNum(prod.qtyProduced)} pcs · Wastage ${fmtNum(prod.wastageKg, 2)} kg)`,
+        notes: prod.notes || `Operator: ${prod.operatorName}`,
+        inQty: 0,
+        outQty: Number(rawUsed.toFixed(3)),
+        netQty: -Number(rawUsed.toFixed(3)),
+        unit: basePool.unit || 'KG',
+        unitCost: basePool.ownershipType === 'Own Material' ? Number(basePool.avgRate) || 0 : 0,
+        totalValue:
+          basePool.ownershipType === 'Own Material'
+            ? Number((rawUsed * (Number(basePool.avgRate) || 0)).toFixed(2))
+            : 0,
+        relatedBatchId: prod.id
+      });
+    }
+
+    if (Array.isArray(prod.linkedConsumablesUsed) && prod.linkedConsumablesUsed.length > 0) {
+      for (let idx = 0; idx < prod.linkedConsumablesUsed.length; idx++) {
+        const row = prod.linkedConsumablesUsed[idx];
+        const used = Number(row.usedQty) || 0;
+        if (used <= 0) continue;
+        const pool =
+          (row.poolId ? pools.find(r => r.id === row.poolId) : null) ||
+          resolveConsumableInventoryPool(state, {
+            consumableId: row.consumableId,
+            consumableName: row.consumableName,
+            poolId: row.poolId,
+            standardId: prod.standardId
+          });
+        if (!pool || pool.id === basePool?.id) continue;
+
+        pushEntry(pool.id, {
+          id: `PRD-CONS-${prod.id}-${idx}`,
+          date: prod.date || '',
+          sortOrder: 2,
+          ref: prod.id,
+          sourceType: 'Consumable Usage',
+          partyOrVendor: 'Internal Production',
+          details: `${row.consumableName} · ${prod.itemName} (${fmtNum(prod.qtyProduced)} pcs / ${fmtNum(rawUsed, 1)} kg batch)`,
+          notes: `Std: ${fmtNum(row.stdQty, 2)} ${row.unit} · Actual: ${fmtNum(used, 2)} ${row.unit}`,
+          inQty: 0,
+          outQty: Number(used.toFixed(3)),
+          netQty: -Number(used.toFixed(3)),
+          unit: pool.unit || row.unit || 'Ltr',
+          unitCost: Number(pool.avgRate) || 0,
+          totalValue: Number((used * (Number(pool.avgRate) || 0)).toFixed(2)),
+          relatedBatchId: prod.id
+        });
+      }
+    } else {
+      const fUsed = Number(prod.furnaceOilUsed) || 0;
+      const lUsed = Number(prod.lubeOilUsed) || 0;
+      const cUsed = Number(prod.crucibleUsedPcs) || 0;
+
+      if (fUsed > 0) {
+        const fPool = findLegacyConsumablePool(prod.standardId, r => r.name.toLowerCase().includes('furnace oil'));
+        if (fPool && fPool.id !== basePool?.id) {
+          pushEntry(fPool.id, {
+            id: `PRD-FURN-${prod.id}`,
+            date: prod.date || '',
+            sortOrder: 2,
+            ref: prod.id,
+            sourceType: 'Consumable Usage',
+            partyOrVendor: 'Internal Production',
+            details: `Furnace / Fuel Oil · ${prod.itemName} (${fmtNum(prod.qtyProduced)} pcs)`,
+            notes: `Batch ${prod.id}`,
+            inQty: 0,
+            outQty: Number(fUsed.toFixed(3)),
+            netQty: -Number(fUsed.toFixed(3)),
+            unit: fPool.unit || 'Ltr',
+            unitCost: Number(fPool.avgRate) || 0,
+            totalValue: Number((fUsed * (Number(fPool.avgRate) || 0)).toFixed(2)),
+            relatedBatchId: prod.id
+          });
+        }
+      }
+
+      if (lUsed > 0) {
+        const lPool = findLegacyConsumablePool(prod.standardId, r => {
+          const n = r.name.toLowerCase();
+          return n.includes('lubrication oil') || n.includes('lube oil') || n.includes('drawing oil');
+        });
+        if (lPool && lPool.id !== basePool?.id) {
+          pushEntry(lPool.id, {
+            id: `PRD-LUBE-${prod.id}`,
+            date: prod.date || '',
+            sortOrder: 2,
+            ref: prod.id,
+            sourceType: 'Consumable Usage',
+            partyOrVendor: 'Internal Production',
+            details: `Lubrication / Drawing Oil · ${prod.itemName} (${fmtNum(prod.qtyProduced)} pcs)`,
+            notes: `Batch ${prod.id}`,
+            inQty: 0,
+            outQty: Number(lUsed.toFixed(3)),
+            netQty: -Number(lUsed.toFixed(3)),
+            unit: lPool.unit || 'Ltr',
+            unitCost: Number(lPool.avgRate) || 0,
+            totalValue: Number((lUsed * (Number(lPool.avgRate) || 0)).toFixed(2)),
+            relatedBatchId: prod.id
+          });
+        }
+      }
+
+      if (cUsed > 0) {
+        const cPool = findLegacyConsumablePool(prod.standardId, r => r.name.toLowerCase().includes('crucible'));
+        if (cPool && cPool.id !== basePool?.id) {
+          pushEntry(cPool.id, {
+            id: `PRD-CRUC-${prod.id}`,
+            date: prod.date || '',
+            sortOrder: 2,
+            ref: prod.id,
+            sourceType: 'Consumable Usage',
+            partyOrVendor: 'Internal Production',
+            details: `Crucible / Tooling Wear · ${prod.itemName} (${fmtNum(prod.qtyProduced)} pcs)`,
+            notes: `Batch ${prod.id}`,
+            inQty: 0,
+            outQty: Number(cUsed.toFixed(3)),
+            netQty: -Number(cUsed.toFixed(3)),
+            unit: cPool.unit || 'Pcs',
+            unitCost: Number(cPool.avgRate) || 0,
+            totalValue: Number((cUsed * (Number(cPool.avgRate) || 0)).toFixed(2)),
+            relatedBatchId: prod.id
+          });
+        }
+      }
+    }
+  }
+
+  // 2b. Weight-Based Consumable Consumption & Period Allocations
+  for (const alloc of state.consumableAllocations || []) {
+    const pool = pools.find(r => r.id === alloc.poolId);
+    if (!pool) continue;
+    const qty = Number(alloc.qtyConsumed) || 0;
+    if (qty <= 0) continue;
+
+    const batchCount = Array.isArray(alloc.batchAllocations) ? alloc.batchAllocations.length : 0;
+    pushEntry(pool.id, {
+      id: `CON-${alloc.id}`,
+      date: alloc.periodTo || alloc.entryDate || '',
+      sortOrder: 2,
+      ref: alloc.id,
+      sourceType: 'Consumable Allocation',
+      partyOrVendor: 'Internal Production',
+      details: `Weight Allocation (${alloc.periodFrom} → ${alloc.periodTo}) · ${batchCount} batch(es) · ${fmtNum(alloc.totalBasisWeightKg, 1)} kg (${alloc.allocationBasis === 'Raw Melted Weight (kg)' ? 'Raw Wt' : 'Finished Wt'})`,
+      notes:
+        alloc.notes ||
+        `Rate: ${fmtNum(alloc.actualRatePerKg, 4)} ${alloc.unit}/kg${alloc.stdTargetPerKg ? ` (Std ${fmtNum(alloc.stdTargetPerKg, 4)} · ${alloc.efficiencyVariancePct && alloc.efficiencyVariancePct > 0 ? '+' : ''}${fmtNum(alloc.efficiencyVariancePct || 0, 1)}%)` : ''}`,
+      inQty: 0,
+      outQty: Number(qty.toFixed(3)),
+      netQty: -Number(qty.toFixed(3)),
+      unit: pool.unit || alloc.unit || 'Ltr',
+      unitCost: Number(alloc.unitRate) || Number(pool.avgRate) || 0,
+      totalValue: Number(alloc.totalCost) || 0
+    });
+  }
+
+  // 3. Dual-Scale Dispatch Audit Adjustments
+  for (const a of state.audits || []) {
+    if (a.status !== 'Approved' || Number(a.adjustmentQtyKg) === 0) continue;
+    const allocs =
+      Array.isArray(a.adjustmentAllocations) && a.adjustmentAllocations.length > 0
+        ? a.adjustmentAllocations
+        : a.adjustmentMaterialId
+          ? [
+              {
+                itemName: a.itemName,
+                materialId: a.adjustmentMaterialId,
+                materialName: pools.find(r => r.id === a.adjustmentMaterialId)?.name || '',
+                adjustmentQtyKg: Number(a.adjustmentQtyKg)
+              }
+            ]
+          : [];
+
+    allocs.forEach((al, idx) => {
+      const adj = Number(al.adjustmentQtyKg) || 0;
+      if (Math.abs(adj) <= 0.0001) return;
+      const pool = pools.find(r => r.id === al.materialId);
+      if (!pool) return;
+
+      const inQty = adj > 0 ? Number(adj.toFixed(3)) : 0;
+      const outQty = adj < 0 ? Number(Math.abs(adj).toFixed(3)) : 0;
+      const postedStamp = a.adjustmentPostedAt ? a.adjustmentPostedAt.slice(0, 10) : a.date;
+      const itemLabel = al.itemName || a.itemName;
+
+      pushEntry(pool.id, {
+        id: `AUD-${a.id}-${idx}`,
+        date: a.date || postedStamp || '',
+        sortOrder: 3,
+        ref: a.id,
+        sourceType: 'Audit Adjustment',
+        partyOrVendor: a.partyName || pool.partyName,
+        details: `Sale Audit (${a.sourceRef}) · ${itemLabel} · ${a.reasonCode || 'Scale Variance'}`,
+        notes: a.reviewerNotes || a.postingEffect || '',
+        inQty,
+        outQty,
+        netQty: Number(adj.toFixed(3)),
+        unit: pool.unit || 'KG',
+        unitCost: pool.ownershipType === 'Own Material' ? Number(pool.avgRate) || 0 : 0,
+        totalValue:
+          pool.ownershipType === 'Own Material'
+            ? Number((Math.abs(adj) * (Number(pool.avgRate) || 0)).toFixed(2))
+            : 0,
+        relatedAuditId: a.id,
+        relatedSaleRef: a.sourceRef
+      });
+    });
+  }
+
+  // 4. Physical Stock & Tank Dip-Stick Reconciliations
+  for (const rec of state.reconciliations || []) {
+    const pool = pools.find(r => r.id === rec.materialId);
+    if (!pool) continue;
+    const v = Number(rec.varianceQty) || 0;
+    const inQty = v > 0 ? Number(v.toFixed(3)) : 0;
+    const outQty = v < 0 ? Number(Math.abs(v).toFixed(3)) : 0;
+
+    pushEntry(pool.id, {
+      id: `REC-${rec.id}`,
+      date: rec.date || '',
+      sortOrder: 4,
+      ref: rec.id,
+      sourceType: 'Physical Reconciliation',
+      partyOrVendor: rec.postedBy || 'Store Audit',
+      details: `Physical Count (${fmtNum(rec.physicalStock, 2)} vs Book ${fmtNum(rec.bookStock, 2)} ${rec.unit}) · ${rec.reason}`,
+      notes: rec.reason || '',
+      inQty,
+      outQty,
+      netQty: Number(v.toFixed(3)),
+      unit: pool.unit || rec.unit || 'KG',
+      unitCost: Number(rec.rate) || Number(pool.avgRate) || 0,
+      totalValue: Number(rec.varianceValue) || 0
+    });
+  }
+
+  // 5. Manual Stock Adjustments (Raw Materials & Consumables)
+  for (const adj of state.adjustments || []) {
+    if (adj.targetModule !== 'Raw Materials' || adj.entryKind !== 'Raw Material Adjustment') continue;
+    const pool = pools.find(r => r.id === adj.targetRef);
+    if (!pool) continue;
+    const q = Number(adj.qtyDelta) || 0;
+    if (Math.abs(q) <= 0.0001) continue;
+    const inQty = q > 0 ? Number(q.toFixed(3)) : 0;
+    const outQty = q < 0 ? Number(Math.abs(q).toFixed(3)) : 0;
+
+    pushEntry(pool.id, {
+      id: `ADJ-${adj.id}`,
+      date: adj.date || '',
+      sortOrder: 5,
+      ref: adj.id,
+      sourceType: 'Stock Adjustment',
+      partyOrVendor: adj.postedBy || 'Adjustment Register',
+      details: `Manual Stock Adjustment (${adj.direction}) · ${adj.reason}`,
+      notes: adj.snapshotSummary || '',
+      inQty,
+      outQty,
+      netQty: Number(q.toFixed(3)),
+      unit: pool.unit || adj.unit || 'KG',
+      unitCost: pool.ownershipType === 'Own Material' ? Number(pool.avgRate) || 0 : 0,
+      totalValue: Math.abs(Number(adj.amountDelta) || 0)
+    });
+  }
+
+  return pools.map(pool => {
+    const rawList = [...(rawEntriesByPool.get(pool.id) || [])];
+    rawList.sort((a, b) => {
+      if (a.date !== b.date) return a.date > b.date ? 1 : -1;
+      if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
+      return a.ref.localeCompare(b.ref);
+    });
+
+    const netMovements = rawList.reduce((s, e) => s + e.inQty - e.outQty, 0);
+    const currentQty = Number(pool.qty) || 0;
+    const rawOpening = Number((currentQty - netMovements).toFixed(3));
+    const openingQty = Math.abs(rawOpening) < 0.0005 ? 0 : rawOpening;
+
+    let running = openingQty;
+    const entries: MaterialLedgerEntry[] = rawList.map(e => {
+      running = Number((running + e.inQty - e.outQty).toFixed(3));
+      if (Math.abs(running) < 0.0005) running = 0;
+      return { ...e, runningBalance: running };
+    });
+
+    const purchaseInQty = Number(
+      entries.filter(e => e.sourceType === 'Purchase / Inward').reduce((s, e) => s + e.inQty, 0).toFixed(3)
+    );
+    const prodOutQty = Number(
+      entries.filter(e => e.sourceType === 'Production Consumption').reduce((s, e) => s + e.outQty, 0).toFixed(3)
+    );
+    const consumableOutQty = Number(
+      entries
+        .filter(e => e.sourceType === 'Consumable Usage' || e.sourceType === 'Consumable Allocation')
+        .reduce((s, e) => s + e.outQty, 0)
+        .toFixed(3)
+    );
+    const auditInQty = Number(
+      entries.filter(e => e.sourceType === 'Audit Adjustment').reduce((s, e) => s + e.inQty, 0).toFixed(3)
+    );
+    const auditOutQty = Number(
+      entries.filter(e => e.sourceType === 'Audit Adjustment').reduce((s, e) => s + e.outQty, 0).toFixed(3)
+    );
+    const recInQty = Number(
+      entries.filter(e => e.sourceType === 'Physical Reconciliation').reduce((s, e) => s + e.inQty, 0).toFixed(3)
+    );
+    const recOutQty = Number(
+      entries.filter(e => e.sourceType === 'Physical Reconciliation').reduce((s, e) => s + e.outQty, 0).toFixed(3)
+    );
+    const adjInQty = Number(
+      entries.filter(e => e.sourceType === 'Stock Adjustment').reduce((s, e) => s + e.inQty, 0).toFixed(3)
+    );
+    const adjOutQty = Number(
+      entries.filter(e => e.sourceType === 'Stock Adjustment').reduce((s, e) => s + e.outQty, 0).toFixed(3)
+    );
+
+    const totalInQty = Number(entries.reduce((s, e) => s + e.inQty, 0).toFixed(3));
+    const totalOutQty = Number(entries.reduce((s, e) => s + e.outQty, 0).toFixed(3));
+    const avgRate = pool.ownershipType === 'Own Material' ? Number(pool.avgRate) || 0 : 0;
+    const bookValue = pool.ownershipType === 'Own Material' ? Number((currentQty * avgRate).toFixed(2)) : 0;
+
+    return {
+      pool,
+      isConsumable: isConsumablePool(state, pool),
+      openingDate: pool.openingDate || entries[0]?.date || 'Opening',
+      openingQty,
+      purchaseInQty,
+      prodOutQty,
+      consumableOutQty,
+      auditInQty,
+      auditOutQty,
+      auditNetQty: Number((auditInQty - auditOutQty).toFixed(3)),
+      recInQty,
+      recOutQty,
+      recNetQty: Number((recInQty - recOutQty).toFixed(3)),
+      adjInQty,
+      adjOutQty,
+      adjNetQty: Number((adjInQty - adjOutQty).toFixed(3)),
+      totalInQty,
+      totalOutQty,
+      closingQty: currentQty,
+      avgRate,
+      bookValue,
+      entries
+    };
+  });
+}
+
+export function matchesBatchRef(batchRef: string | undefined | null, batchId: string): boolean {
+  const target = String(batchId || '').trim();
+  if (!target || !batchRef) return false;
+  return String(batchRef)
+    .split(',')
+    .map(tok => tok.trim())
+    .some(tok => tok === target);
+}
+
+export interface PendingPayrollBatchLine {
+  payroll: PayrollRecord;
+  resolvedRate: number;
+  resolvedGross: number;
+}
+
+export interface PendingPayrollOperatorGroup {
+  groupKey: string;
+  employee: EmployeeMaster | null;
+  employeeId: string;
+  employeeName: string;
+  wageType: string;
+  machine: string;
+  loanBalance: number;
+  isOperatorRecorded: boolean;
+  items: PendingPayrollBatchLine[];
+  payIds: string[];
+  batchRefs: string[];
+  dateFrom: string;
+  dateTo: string;
+  totalQtyOrDays: number;
+  totalGrossWages: number;
+  uniqueItemNames: string[];
+}
+
+export function groupPendingPayrollsByOperator(state: ERPState): PendingPayrollOperatorGroup[] {
+  const pending = (state.payrolls || []).filter(p => p.paymentStatus === 'Pending Approval');
+  const groups = new Map<string, PendingPayrollOperatorGroup>();
+
+  for (const p of pending) {
+    const linkedBatch = p.batchRef ? (state.productions || []).find(b => b.id === p.batchRef) : undefined;
+    const rawName = String(p.employeeName || linkedBatch?.operatorName || '').trim();
+    const isExplicitUnassigned =
+      !p.employeeId && (!rawName || rawName === 'Unassigned / Floor Operator' || rawName === 'Floor Operator');
+
+    const emp =
+      (p.employeeId ? state.employees.find(e => e.id === p.employeeId) : undefined) ||
+      (!isExplicitUnassigned
+        ? state.employees.find(e => e.name.trim().toLowerCase() === rawName.toLowerCase())
+        : undefined) ||
+      null;
+
+    const matchedItem = p.itemCode ? state.items.find(i => i.code === p.itemCode) : undefined;
+    const resolvedRate =
+      Number(p.rate) > 0
+        ? Number(p.rate)
+        : emp?.wageType === 'Piece-Rate'
+          ? Number(matchedItem?.pieceRate) || Number(emp?.defaultRate) || 0
+          : Number(emp?.defaultRate) || Number(matchedItem?.pieceRate) || 0;
+    const resolvedGross = Number(((Number(p.qtyOrDays) || 0) * resolvedRate).toFixed(2));
+
+    const groupKey = emp
+      ? `emp:${emp.id}`
+      : !isExplicitUnassigned
+        ? `op:${rawName.toLowerCase()}`
+        : 'unassigned';
+
+    let grp = groups.get(groupKey);
+    if (!grp) {
+      grp = {
+        groupKey,
+        employee: emp,
+        employeeId: emp?.id || p.employeeId || '',
+        employeeName: emp?.name || rawName || 'Unassigned / Floor Operator',
+        wageType: emp?.wageType || p.wageType || 'Piece-Rate',
+        machine: emp?.machine || p.machine || 'Production Floor',
+        loanBalance: emp ? Number(emp.loanBalance) || 0 : 0,
+        isOperatorRecorded: Boolean(emp),
+        items: [],
+        payIds: [],
+        batchRefs: [],
+        dateFrom: p.date || '',
+        dateTo: p.date || '',
+        totalQtyOrDays: 0,
+        totalGrossWages: 0,
+        uniqueItemNames: []
+      };
+      groups.set(groupKey, grp);
+    }
+
+    grp.items.push({
+      payroll: p,
+      resolvedRate,
+      resolvedGross
+    });
+    grp.payIds.push(p.id);
+    if (p.batchRef) grp.batchRefs.push(p.batchRef);
+    if (p.date && (!grp.dateFrom || p.date < grp.dateFrom)) grp.dateFrom = p.date;
+    if (p.date && (!grp.dateTo || p.date > grp.dateTo)) grp.dateTo = p.date;
+    grp.totalQtyOrDays = Number((grp.totalQtyOrDays + (Number(p.qtyOrDays) || 0)).toFixed(2));
+    grp.totalGrossWages = Number((grp.totalGrossWages + resolvedGross).toFixed(2));
+    const iName = p.itemName || linkedBatch?.itemName || '';
+    if (iName && !grp.uniqueItemNames.includes(iName)) {
+      grp.uniqueItemNames.push(iName);
+    }
+  }
+
+  return Array.from(groups.values());
+}
+
+
 
 

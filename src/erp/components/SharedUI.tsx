@@ -7,22 +7,17 @@ import {
   FileSpreadsheet,
   Info,
   Pencil,
-  Plus,
   RotateCcw,
   Search,
-  Trash2,
   X,
   XCircle
 } from 'lucide-react';
 import {
   computeLiveConsumableMetrics,
-  getConsumableMasters,
   getItemUsageSummary,
   getRawMaterialMasters,
   getStandardForItem,
-  getStandardProcessLabels,
-  isConsumableMaterial,
-  resolveConsumableInventoryPool
+  getStandardProcessLabels
 } from '../engine';
 import { PROCESS_TYPES } from '../seed';
 import type {
@@ -31,10 +26,9 @@ import type {
   ItemMaster,
   MaterialStandard,
   RouteId,
-  StandardConsumableNorm,
   ToastMessage
 } from '../types';
-import { fmtCurr, fmtNum } from '../utils';
+import { fmtCurr, fmtNum, fmtRate } from '../utils';
 
 export interface NumericInputProps
   extends Omit<React.InputHTMLAttributes<HTMLInputElement>, 'type' | 'value' | 'onChange'> {
@@ -528,7 +522,7 @@ export const LiveConsumablesPanel: React.FC<{
             <tr>
               <th className="px-4 py-2.5 font-semibold">Consumable / Tooling Norm</th>
               <th className="px-4 py-2.5 font-semibold text-right">Configured Standard</th>
-              <th className="px-4 py-2.5 font-semibold text-right">Batch-Only Avg</th>
+              <th className="px-4 py-2.5 font-semibold text-right">Batch &amp; Alloc. Avg</th>
               <th className="px-4 py-2.5 font-semibold text-right">Audit True-Up Adj.</th>
               <th className="px-4 py-2.5 font-semibold text-right">Live Reconciled Avg</th>
               <th className="px-4 py-2.5 font-semibold text-right">Consumption Variance</th>
@@ -690,7 +684,7 @@ export const ItemQuickPopup: React.FC<{
                 </div>
                 <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200">
                   <div className="text-[11px] text-amber-800">Operator Piece Rate</div>
-                  <div className="font-mono tabular-nums font-bold text-amber-950 mt-0.5">{fmtCurr(item.pieceRate || 0)} / pc</div>
+                  <div className="font-mono tabular-nums font-bold text-amber-950 mt-0.5">{fmtRate(item.pieceRate || 0)} / pc</div>
                 </div>
                 <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200">
                   <div className="text-[11px] text-slate-500">Assigned Machine</div>
@@ -750,10 +744,6 @@ export interface StandardEditorPayload {
   processType: string;
   batchBasisKg: number;
   wastagePct: number;
-  furnaceOilLtr: number;
-  lubeOilLtr: number;
-  crucibleLifeKg: number;
-  linkedConsumables: StandardConsumableNorm[];
   notes: string;
   isDefault: boolean;
 }
@@ -771,78 +761,10 @@ export const StandardEditorPopup: React.FC<{
   const [processType, setProcessType] = useState(initialStd.processType || 'Melting & Die-Casting');
   const [batchBasisKg, setBatchBasisKg] = useState(Number(initialStd.batchBasisKg) || 1000);
   const [wastagePct, setWastagePct] = useState(Number(initialStd.wastagePct) || 0);
-  const [furnaceOilLtr, setFurnaceOilLtr] = useState(Number(initialStd.furnaceOilLtr) || 0);
-  const [lubeOilLtr, setLubeOilLtr] = useState(Number(initialStd.lubeOilLtr) || 0);
-  const [crucibleLifeKg, setCrucibleLifeKg] = useState(Number(initialStd.crucibleLifeKg) || 0);
-  const [linkedConsumables, setLinkedConsumables] = useState<StandardConsumableNorm[]>([]);
   const [notes, setNotes] = useState(initialStd.notes || '');
   const [isDefault, setIsDefault] = useState(Boolean(initialStd.isDefault));
 
   const baseMaterials = getRawMaterialMasters(state);
-  const consumableMasters = getConsumableMasters(state);
-  const consumablePools = (state.rawMaterials || []).filter(
-    r => r.category === 'Consumables' || isConsumableMaterial(r)
-  );
-
-  const buildLegacySeededConsumables = (std: MaterialStandard): StandardConsumableNorm[] => {
-    const labels = getStandardProcessLabels(std);
-    const list: StandardConsumableNorm[] = [];
-    const matchCon = (subs: string[]) =>
-      consumableMasters.find(c => subs.some(sub => c.name.toLowerCase().includes(sub)));
-
-    if (Number(std.furnaceOilLtr) > 0) {
-      const con = matchCon(['furnace', 'heat', 'fuel oil']);
-      const pool = resolveConsumableInventoryPool(state, {
-        consumableId: con?.id,
-        consumableName: con?.name || labels.primaryOilLabel,
-        standardId: std.id
-      });
-      list.push({
-        id: 'SCN-1',
-        consumableId: con?.id || '',
-        consumableName: con?.name || labels.primaryOilLabel,
-        unit: con?.unit || 'Ltr',
-        rateType: 'per_basis',
-        rateValue: Number(std.furnaceOilLtr),
-        poolId: pool?.id || ''
-      });
-    }
-    if (Number(std.lubeOilLtr) > 0) {
-      const con = matchCon(['lubrication', 'lube', 'drawing', 'coolant']);
-      const pool = resolveConsumableInventoryPool(state, {
-        consumableId: con?.id,
-        consumableName: con?.name || labels.secondaryOilLabel,
-        standardId: std.id
-      });
-      list.push({
-        id: 'SCN-2',
-        consumableId: con?.id || '',
-        consumableName: con?.name || labels.secondaryOilLabel,
-        unit: con?.unit || 'Ltr',
-        rateType: 'per_basis',
-        rateValue: Number(std.lubeOilLtr),
-        poolId: pool?.id || ''
-      });
-    }
-    if (Number(std.crucibleLifeKg) > 0) {
-      const con = matchCon(['crucible', 'die', 'tool']);
-      const pool = resolveConsumableInventoryPool(state, {
-        consumableId: con?.id,
-        consumableName: con?.name || labels.toolingLabel,
-        standardId: std.id
-      });
-      list.push({
-        id: 'SCN-3',
-        consumableId: con?.id || '',
-        consumableName: con?.name || labels.toolingLabel,
-        unit: con?.unit || labels.toolingShortUnit,
-        rateType: 'life_kg',
-        rateValue: Number(std.crucibleLifeKg),
-        poolId: pool?.id || ''
-      });
-    }
-    return list;
-  };
 
   useEffect(() => {
     if (open) {
@@ -850,18 +772,8 @@ export const StandardEditorPopup: React.FC<{
       setProcessType(initialStd.processType || 'Melting & Die-Casting');
       setBatchBasisKg(Number(initialStd.batchBasisKg) || 1000);
       setWastagePct(Number(initialStd.wastagePct) || 0);
-      setFurnaceOilLtr(Number(initialStd.furnaceOilLtr) || 0);
-      setLubeOilLtr(Number(initialStd.lubeOilLtr) || 0);
-      setCrucibleLifeKg(Number(initialStd.crucibleLifeKg) || 0);
       setNotes(initialStd.notes || '');
       setIsDefault(Boolean(initialStd.isDefault));
-      if (Array.isArray(initialStd.linkedConsumables) && initialStd.linkedConsumables.length > 0) {
-        setLinkedConsumables(initialStd.linkedConsumables.map(lc => ({ ...lc })));
-      } else if (mode === 'edit') {
-        setLinkedConsumables(buildLegacySeededConsumables(initialStd));
-      } else {
-        setLinkedConsumables([]);
-      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, initialStd, mode]);
@@ -873,46 +785,7 @@ export const StandardEditorPopup: React.FC<{
   const missingMaterialsForNew = mode === 'new' && baseMaterials.length === 0;
   const formLabels = getStandardProcessLabels({ processType });
 
-  const makeRowId = () => `SCN-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-
-  const handleAddConsumableRow = () => {
-    const usedIds = new Set(linkedConsumables.map(lc => lc.consumableId).filter(Boolean));
-    const candidate = consumableMasters.find(c => !usedIds.has(c.id)) || consumableMasters[0];
-    if (!candidate) {
-      onGoToMaterials();
-      return;
-    }
-    const pool = resolveConsumableInventoryPool(state, {
-      consumableId: candidate.id,
-      consumableName: candidate.name
-    });
-    const isLifeBased = candidate.unit === 'Pcs';
-    setLinkedConsumables(prev => [
-      ...prev,
-      {
-        id: makeRowId(),
-        consumableId: candidate.id,
-        consumableName: candidate.name,
-        unit: candidate.unit || 'Ltr',
-        rateType: isLifeBased ? 'life_kg' : 'per_basis',
-        rateValue: isLifeBased ? 5000 : 10,
-        poolId: pool?.id || ''
-      }
-    ]);
-  };
-
-  const handleUpdateConsumableRow = (rowId: string, patch: Partial<StandardConsumableNorm>) => {
-    setLinkedConsumables(prev => prev.map(r => (r.id === rowId ? { ...r, ...patch } : r)));
-  };
-
-  const handleRemoveConsumableRow = (rowId: string) => {
-    setLinkedConsumables(prev => prev.filter(r => r.id !== rowId));
-  };
-
   const applyPreset = (presetKey: 'steel_deep_drawing' | 'silver_casting') => {
-    const findCon = (subs: string[]) =>
-      consumableMasters.find(c => subs.some(sub => c.name.toLowerCase().includes(sub)));
-
     if (presetKey === 'steel_deep_drawing') {
       if (!material) {
         const steelMatch = baseMaterials.find(m => /steel|sheet|crca|iron/i.test(m.name));
@@ -921,40 +794,7 @@ export const StandardEditorPopup: React.FC<{
       setProcessType('Cutting & Deep Drawing');
       setBatchBasisKg(1000);
       setWastagePct(10.0);
-      setFurnaceOilLtr(0);
-      setLubeOilLtr(5.0);
-      setCrucibleLifeKg(25000);
-      setNotes(
-        'Blank shearing + deep drawing skeleton/trim scrap norm; cold press, drawing oil coat & press die wear'
-      );
-      const nextLinked: StandardConsumableNorm[] = [];
-      const drawCon = findCon(['drawing', 'lube', 'lubrication', 'coolant']);
-      if (drawCon) {
-        const pool = resolveConsumableInventoryPool(state, { consumableId: drawCon.id, consumableName: drawCon.name });
-        nextLinked.push({
-          id: makeRowId(),
-          consumableId: drawCon.id,
-          consumableName: drawCon.name,
-          unit: drawCon.unit || 'Ltr',
-          rateType: 'per_basis',
-          rateValue: 5.0,
-          poolId: pool?.id || ''
-        });
-      }
-      const dieCon = findCon(['die', 'tool', 'insert']);
-      if (dieCon) {
-        const pool = resolveConsumableInventoryPool(state, { consumableId: dieCon.id, consumableName: dieCon.name });
-        nextLinked.push({
-          id: makeRowId(),
-          consumableId: dieCon.id,
-          consumableName: dieCon.name,
-          unit: dieCon.unit || 'Pcs',
-          rateType: 'life_kg',
-          rateValue: 25000,
-          poolId: pool?.id || ''
-        });
-      }
-      if (nextLinked.length > 0) setLinkedConsumables(nextLinked);
+      setNotes('Blank shearing + deep drawing skeleton/trim scrap norm per 1,000 kg charge');
     } else {
       if (!material) {
         const silverMatch = baseMaterials.find(m => /silver|alum/i.test(m.name));
@@ -963,85 +803,12 @@ export const StandardEditorPopup: React.FC<{
       setProcessType('Melting & Die-Casting');
       setBatchBasisKg(1000);
       setWastagePct(6.0);
-      setFurnaceOilLtr(200);
-      setLubeOilLtr(3.0);
-      setCrucibleLifeKg(5000);
-      setNotes('Standard melting, furnace/lube oil & crucible wear norm per 1,000 kg charge');
-      const nextLinked: StandardConsumableNorm[] = [];
-      const fCon = findCon(['furnace', 'fuel']);
-      if (fCon) {
-        const pool = resolveConsumableInventoryPool(state, { consumableId: fCon.id, consumableName: fCon.name });
-        nextLinked.push({
-          id: makeRowId(),
-          consumableId: fCon.id,
-          consumableName: fCon.name,
-          unit: fCon.unit || 'Ltr',
-          rateType: 'per_basis',
-          rateValue: 200,
-          poolId: pool?.id || ''
-        });
-      }
-      const lCon = findCon(['lubrication', 'lube']);
-      if (lCon) {
-        const pool = resolveConsumableInventoryPool(state, { consumableId: lCon.id, consumableName: lCon.name });
-        nextLinked.push({
-          id: makeRowId(),
-          consumableId: lCon.id,
-          consumableName: lCon.name,
-          unit: lCon.unit || 'Ltr',
-          rateType: 'per_basis',
-          rateValue: 3.0,
-          poolId: pool?.id || ''
-        });
-      }
-      const cCon = findCon(['crucible', 'pot']);
-      if (cCon) {
-        const pool = resolveConsumableInventoryPool(state, { consumableId: cCon.id, consumableName: cCon.name });
-        nextLinked.push({
-          id: makeRowId(),
-          consumableId: cCon.id,
-          consumableName: cCon.name,
-          unit: cCon.unit || 'Pcs',
-          rateType: 'life_kg',
-          rateValue: 5000,
-          poolId: pool?.id || ''
-        });
-      }
-      if (nextLinked.length > 0) setLinkedConsumables(nextLinked);
+      setNotes('Standard melting & casting wastage norm per 1,000 kg charge');
     }
   };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const cleanedLinked = linkedConsumables.filter(
-      lc => lc.consumableName.trim().length > 0 && Number(lc.rateValue) >= 0
-    );
-
-    let derivedFurnace = furnaceOilLtr;
-    let derivedLube = lubeOilLtr;
-    let derivedCrucible = crucibleLifeKg;
-
-    if (cleanedLinked.length > 0) {
-      derivedFurnace = 0;
-      derivedLube = 0;
-      derivedCrucible = 0;
-      for (const lc of cleanedLinked) {
-        const n = lc.consumableName.toLowerCase();
-        const val = Number(lc.rateValue) || 0;
-        if (n.includes('furnace') || n.includes('heat') || n.includes('fuel oil')) {
-          derivedFurnace += val;
-        } else if (n.includes('lube') || n.includes('lubrication') || n.includes('drawing') || n.includes('coolant')) {
-          derivedLube += val;
-        } else if (n.includes('crucible') || n.includes('pot') || n.includes('die') || lc.unit === 'Pcs') {
-          if (lc.rateType === 'life_kg') {
-            derivedCrucible = val;
-          } else if (val > 0) {
-            derivedCrucible = Math.round((Number(batchBasisKg) || 1000) / val);
-          }
-        }
-      }
-    }
-
     onSave({
       mode,
       standardId: initialStd.id,
@@ -1049,10 +816,6 @@ export const StandardEditorPopup: React.FC<{
       processType,
       batchBasisKg,
       wastagePct,
-      furnaceOilLtr: Number(derivedFurnace.toFixed(2)),
-      lubeOilLtr: Number(derivedLube.toFixed(2)),
-      crucibleLifeKg: Number(derivedCrucible),
-      linkedConsumables: cleanedLinked,
       notes: notes.trim(),
       isDefault
     });
@@ -1065,7 +828,7 @@ export const StandardEditorPopup: React.FC<{
       }}
       className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs z-[46] flex items-center justify-center p-4 no-print"
     >
-      <div className="bg-white rounded-xl shadow-2xl border border-slate-200 max-w-4xl w-full max-h-[90vh] overflow-y-auto">
+      <div className="bg-white rounded-xl shadow-2xl border border-slate-200 max-w-2xl w-full max-h-[90vh] overflow-y-auto">
         <div className="px-5 py-4 bg-slate-50 border-b border-slate-200 flex items-start justify-between gap-3">
           <div>
             <div className="flex flex-wrap items-center gap-2">
@@ -1084,8 +847,8 @@ export const StandardEditorPopup: React.FC<{
             </div>
             <p className="text-xs text-slate-500 mt-1">
               {mode === 'new'
-                ? 'Select a Base Raw Material, set wastage %, and link Process Consumables that will be automatically deducted during production.'
-                : 'Update the base material, scrap/wastage %, or linked process consumables for this standard.'}
+                ? 'Select a Base Raw Material, Manufacturing Process, Batch Basis Weight, and Wastage % norm.'
+                : 'Update the base material, process type, batch basis, or scrap/wastage % for this standard.'}
             </p>
           </div>
           <button
@@ -1206,201 +969,13 @@ export const StandardEditorPopup: React.FC<{
             </div>
           </div>
 
-          {/* SECTION 3: LINKED CONSUMABLES */}
-          <div className="rounded-xl border border-amber-200 bg-amber-50/40 p-4 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h4 className="text-xs font-bold text-slate-900">
-                  3. Linked Consumables for {material || 'this Base Material'} ({linkedConsumables.length})
-                </h4>
-                <p className="text-[11px] text-slate-600 mt-0.5">
-                  Every consumable linked here calculates proportionally during Production and deducts from its Inventory Pool.
-                </p>
-              </div>
-              <div className="flex items-center gap-2">
-                {consumableMasters.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={handleAddConsumableRow}
-                    className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-white bg-amber-600 hover:bg-amber-700 rounded-lg shadow-xs transition"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>Link Consumable</span>
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {consumableMasters.length === 0 ? (
-              <div className="bg-white border border-amber-200 rounded-lg p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
-                <span className="text-slate-700">
-                  No <strong>Process Consumables</strong> added yet in the Materials section. Add Furnace Oil, Lubrication Oil, Crucibles, or Flux first to link them here.
-                </span>
-                <button
-                  type="button"
-                  onClick={onGoToMaterials}
-                  className="px-3 py-1.5 text-xs font-semibold text-amber-900 bg-amber-100 hover:bg-amber-200 rounded-lg border border-amber-300 whitespace-nowrap"
-                >
-                  Add Consumables in Materials →
-                </button>
-              </div>
-            ) : linkedConsumables.length === 0 ? (
-              <div className="bg-white border border-dashed border-amber-300 rounded-lg p-4 text-center text-xs text-slate-500">
-                No consumables linked to this standard yet. Click <strong>+ Link Consumable</strong> above to connect consumables (e.g. Furnace Oil, Lubrication Oil, Crucibles).
-              </div>
-            ) : (
-              <div className="space-y-2">
-                {linkedConsumables.map(row => {
-                  const matchedPool = row.poolId
-                    ? consumablePools.find(p => p.id === row.poolId)
-                    : resolveConsumableInventoryPool(state, {
-                        consumableId: row.consumableId,
-                        consumableName: row.consumableName,
-                        standardId: initialStd.id
-                      });
-                  return (
-                    <div
-                      key={row.id}
-                      className="bg-white border border-slate-200 rounded-lg p-2.5 grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end"
-                    >
-                      <div className="sm:col-span-4">
-                        <label className="block text-[11px] font-semibold text-slate-600 mb-1">Consumable *</label>
-                        <select
-                          value={row.consumableId || '__unlisted__'}
-                          onChange={e => {
-                            const nextIdVal = e.target.value;
-                            const chosenCon = consumableMasters.find(c => c.id === nextIdVal);
-                            if (!chosenCon) return;
-                            const nextPool = resolveConsumableInventoryPool(state, {
-                              consumableId: chosenCon.id,
-                              consumableName: chosenCon.name
-                            });
-                            handleUpdateConsumableRow(row.id, {
-                              consumableId: chosenCon.id,
-                              consumableName: chosenCon.name,
-                              unit: chosenCon.unit || 'Ltr',
-                              rateType: chosenCon.unit === 'Pcs' ? 'life_kg' : 'per_basis',
-                              poolId: nextPool?.id || ''
-                            });
-                          }}
-                          className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
-                        >
-                          {!row.consumableId && (
-                            <option value="__unlisted__">
-                              {row.consumableName} ({row.unit})
-                            </option>
-                          )}
-                          {consumableMasters.map(c => (
-                            <option key={c.id} value={c.id}>
-                              {c.name} ({c.id} · {c.unit || 'Ltr'})
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-
-                      <div className="sm:col-span-3">
-                        <label className="block text-[11px] font-semibold text-slate-600 mb-1">Deduction Formula</label>
-                        <select
-                          value={row.rateType}
-                          onChange={e =>
-                            handleUpdateConsumableRow(row.id, {
-                              rateType: e.target.value as 'per_basis' | 'life_kg'
-                            })
-                          }
-                          className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
-                        >
-                          <option value="per_basis">Qty per {fmtNum(batchBasisKg)} kg raw</option>
-                          <option value="life_kg">1 {row.unit} per N kg melt/wear</option>
-                        </select>
-                      </div>
-
-                      <div className="sm:col-span-2">
-                        <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                          {row.rateType === 'life_kg' ? `Life (kg / ${row.unit})` : `Norm (${row.unit})`}
-                        </label>
-                        <NumericInput
-                          min={0}
-                          value={row.rateValue}
-                          onValueChange={val =>
-                            handleUpdateConsumableRow(row.id, {
-                              rateValue: Math.max(0, val)
-                            })
-                          }
-                          className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded-lg bg-white"
-                        />
-                      </div>
-
-                      <div className="sm:col-span-2">
-                        <label className="block text-[11px] font-semibold text-slate-600 mb-1">Inventory Pool</label>
-                        <select
-                          value={row.poolId || ''}
-                          onChange={e => handleUpdateConsumableRow(row.id, { poolId: e.target.value })}
-                          className="w-full px-2 py-1.5 text-[11px] border border-slate-300 rounded-lg bg-white"
-                        >
-                          <option value="">
-                            {matchedPool ? `Auto (${matchedPool.id})` : 'Auto-Match'}
-                          </option>
-                          {consumablePools.map(p => (
-                            <option key={p.id} value={p.id}>
-                              {p.id}: {p.name} ({fmtNum(p.qty, 1)} {p.unit})
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-
-                      <div className="sm:col-span-1 flex justify-end">
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveConsumableRow(row.id)}
-                          title={`Unlink ${row.consumableName}`}
-                          className="p-1.5 text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg transition"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-
-            {linkedConsumables.length === 0 && (
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-amber-200/60">
-                <div>
-                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                    Fallback {formLabels.primaryOilLabel} (Ltr / {batchBasisKg} kg)
-                  </label>
-                  <NumericInput
-                    min={0}
-                    value={furnaceOilLtr}
-                    onValueChange={val => setFurnaceOilLtr(val)}
-                    className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded-lg bg-white"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                    Fallback {formLabels.secondaryOilLabel} (Ltr / {batchBasisKg} kg)
-                  </label>
-                  <NumericInput
-                    min={0}
-                    value={lubeOilLtr}
-                    onValueChange={val => setLubeOilLtr(val)}
-                    className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded-lg bg-white"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                    Fallback {formLabels.toolingLabel} ({formLabels.toolingUnit})
-                  </label>
-                  <NumericInput
-                    min={0}
-                    value={crucibleLifeKg}
-                    onValueChange={val => setCrucibleLifeKg(val)}
-                    className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded-lg bg-white"
-                  />
-                </div>
-              </div>
-            )}
+          {/* Consumables allocation note */}
+          <div className="px-3.5 py-2.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-600 flex items-start gap-2">
+            <Info className="w-4 h-4 text-slate-500 shrink-0 mt-0.5" />
+            <span>
+              Consumables are allocated directly when physically empty under{' '}
+              <strong>Production → Consumable Consumption</strong> and do not need to be linked to standards.
+            </span>
           </div>
 
           <div>
@@ -1409,7 +984,7 @@ export const StandardEditorPopup: React.FC<{
               type="text"
               value={notes}
               onChange={e => setNotes(e.target.value)}
-              placeholder="e.g. Blank shearing + 2-stage deep drawing scrap norm, drawing oil coat & press die regrind life"
+              placeholder="e.g. Blank shearing + 2-stage deep drawing scrap norm"
               className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
             />
           </div>

@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  BookOpen,
   CheckCircle2,
   ChevronRight,
   Flag,
@@ -21,7 +22,7 @@ import {
   Wrench,
   X
 } from 'lucide-react';
-import { ExportButtons, FilterBar, LiveConsumablesPanel, NumericInput } from '../components/SharedUI';
+import { ExportButtons, FilterBar, NumericInput } from '../components/SharedUI';
 import { resolveConsumptionFlag, resolveItemWeightFlag } from '../actions';
 import {
   getAccountUsageSummary,
@@ -62,6 +63,7 @@ interface ConfigurationsViewProps {
   onQuickItem: (code: string) => void;
   onOpenStandardEditor: (mode: 'edit' | 'new', std?: Partial<MaterialStandard>) => void;
   onOpenWizard?: () => void;
+  onOpenMaterialLedger?: (poolId: string) => void;
   editingItemCode: string | null;
   setEditingItemCode: (code: string | null) => void;
 }
@@ -76,6 +78,7 @@ export const ConfigurationsView: React.FC<ConfigurationsViewProps> = ({
   onQuickItem,
   onOpenStandardEditor,
   onOpenWizard,
+  onOpenMaterialLedger,
   editingItemCode,
   setEditingItemCode
 }) => {
@@ -84,7 +87,6 @@ export const ConfigurationsView: React.FC<ConfigurationsViewProps> = ({
   const [newMaterialUnit, setNewMaterialUnit] = useState<'KG' | 'Pcs'>('KG');
   const [newConsumableName, setNewConsumableName] = useState('');
   const [newConsumableUnit, setNewConsumableUnit] = useState<'Ltr' | 'KG' | 'Pcs'>('Ltr');
-  const [stdPanelId, setStdPanelId] = useState('');
 
   const rawMaterialMasters = useMemo(() => getRawMaterialMasters(state), [state.materials]);
   const consumableMasters = useMemo(() => getConsumableMasters(state), [state.materials]);
@@ -473,9 +475,6 @@ export const ConfigurationsView: React.FC<ConfigurationsViewProps> = ({
             ]
           };
         });
-        if (stdPanelId === std.id) {
-          setStdPanelId('');
-        }
         onNotify(`Standard ${std.id} (${std.material}) deleted.`, 'info');
       }
     });
@@ -910,6 +909,13 @@ export const ConfigurationsView: React.FC<ConfigurationsViewProps> = ({
                           s => s.materialId === mat.id || s.material.toLowerCase() === mat.name.toLowerCase()
                         );
                         const primaryStd = linkedStds[0];
+                        const matchingPools = (state.rawMaterials || []).filter(
+                          r =>
+                            !isConsumablePool(state, r) &&
+                            (r.materialId === mat.id ||
+                              r.name.trim().toLowerCase() === mat.name.trim().toLowerCase() ||
+                              linkedStds.some(s => s.id === r.standardId))
+                        );
                         return (
                           <tr key={mat.id} className="hover:bg-slate-50">
                             <td className="px-4 py-3 font-mono font-bold text-slatebrand-700 whitespace-nowrap">
@@ -919,15 +925,41 @@ export const ConfigurationsView: React.FC<ConfigurationsViewProps> = ({
                             <td className="px-4 py-3">
                               <button
                                 type="button"
-                                onClick={() =>
-                                  primaryStd
-                                    ? onOpenStandardEditor('edit', primaryStd)
-                                    : onOpenStandardEditor('new', { material: mat.name, materialId: mat.id })
+                                onClick={() => {
+                                  if (matchingPools.length > 0 && onOpenMaterialLedger) {
+                                    onOpenMaterialLedger(matchingPools[0].id);
+                                  } else if (primaryStd) {
+                                    onOpenStandardEditor('edit', primaryStd);
+                                  } else {
+                                    onOpenStandardEditor('new', { material: mat.name, materialId: mat.id });
+                                  }
+                                }}
+                                title={
+                                  matchingPools.length > 0
+                                    ? `Open Stock Ledger for ${mat.name}`
+                                    : `Define Standard for ${mat.name}`
                                 }
-                                className="font-bold text-slatebrand-700 hover:underline text-left"
+                                className="inline-flex items-center gap-1.5 font-bold text-slatebrand-700 hover:underline text-left"
                               >
-                                {mat.name}
+                                <span>{mat.name}</span>
+                                {matchingPools.length > 0 && <BookOpen className="w-3.5 h-3.5 opacity-65 shrink-0" />}
                               </button>
+                              {matchingPools.length > 0 && onOpenMaterialLedger && (
+                                <div className="flex flex-wrap gap-1 mt-1">
+                                  {matchingPools.map(mp => (
+                                    <button
+                                      key={mp.id}
+                                      type="button"
+                                      onClick={() => onOpenMaterialLedger(mp.id)}
+                                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slatebrand-50 hover:bg-slatebrand-100 text-slatebrand-800 border border-slatebrand-200 text-[10px] font-medium"
+                                    >
+                                      <span>
+                                        {mp.name} ({mp.ownershipType === 'Party Material' ? mp.partyName : 'Own'})
+                                      </span>
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
                             </td>
                             <td className="px-4 py-3">
                               <div className="flex flex-wrap items-center gap-1.5">
@@ -938,7 +970,7 @@ export const ConfigurationsView: React.FC<ConfigurationsViewProps> = ({
                                     className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 font-semibold"
                                   >
                                     <Plus className="w-3 h-3" />
-                                    <span>Link Consumables &amp; Std</span>
+                                    <span>Add Standard</span>
                                   </button>
                                 ) : (
                                   linkedStds.map(s => (
@@ -999,7 +1031,7 @@ export const ConfigurationsView: React.FC<ConfigurationsViewProps> = ({
                 <span className="font-bold text-sm text-slate-900">
                   Process Consumables Directory ({consumableMasters.length})
                 </span>
-                <span className="text-[11px] text-slate-500">Linked inside Standards</span>
+                <span className="text-[11px] text-slate-500">Allocated when physically consumed</span>
               </div>
               <div className="overflow-x-auto">
                 <table className="w-full text-xs text-left">
@@ -1021,14 +1053,57 @@ export const ConfigurationsView: React.FC<ConfigurationsViewProps> = ({
                     ) : (
                       consumableMasters.map(con => {
                         const usage = getMaterialUsageSummary(state, con);
+                        const matchingConsPools = (state.rawMaterials || []).filter(
+                          r =>
+                            isConsumablePool(state, r) &&
+                            (r.materialId === con.id ||
+                              r.name.trim().toLowerCase() === con.name.trim().toLowerCase() ||
+                              r.name.toLowerCase().includes(con.name.trim().toLowerCase()))
+                        );
                         return (
                           <tr key={con.id} className="hover:bg-slate-50">
                             <td className="px-4 py-3 font-mono font-bold text-amber-700 whitespace-nowrap">{con.id}</td>
                             <td className="px-4 py-3">
-                              <div className="font-semibold text-slate-900">{con.name}</div>
-                              {usage.standardsCount > 0 && (
-                                <div className="text-[10px] text-slate-500">
-                                  Linked in {usage.standardsCount} standard(s)
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (matchingConsPools.length > 0 && onOpenMaterialLedger) {
+                                    onOpenMaterialLedger(matchingConsPools[0].id);
+                                  } else {
+                                    onNotify(
+                                      `No stock pool found for "${con.name}" yet. Add one in Consumable Items Inventory to open its ledger.`,
+                                      'info'
+                                    );
+                                  }
+                                }}
+                                title={
+                                  matchingConsPools.length > 0
+                                    ? `Open Stock Ledger for ${con.name}`
+                                    : `No stock pool for ${con.name} yet`
+                                }
+                                className={`inline-flex items-center gap-1.5 font-semibold text-left ${
+                                  matchingConsPools.length > 0
+                                    ? 'text-amber-800 hover:text-amber-950 hover:underline'
+                                    : 'text-slate-800 hover:text-slate-950'
+                                }`}
+                              >
+                                <span>{con.name}</span>
+                                {matchingConsPools.length > 0 && <BookOpen className="w-3.5 h-3.5 opacity-65 shrink-0" />}
+                              </button>
+                              {matchingConsPools.length > 0 && onOpenMaterialLedger && (
+                                <div className="flex flex-wrap gap-1 mt-1">
+                                  {matchingConsPools.map(mp => (
+                                    <button
+                                      key={mp.id}
+                                      type="button"
+                                      onClick={() => onOpenMaterialLedger(mp.id)}
+                                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 text-[10px] font-medium"
+                                    >
+                                      <span>
+                                        {mp.name} ({fmtNum(mp.qty, 1)} {mp.unit})
+                                      </span>
+                                    </button>
+                                  ))}
                                 </div>
                               )}
                             </td>
@@ -1069,7 +1144,7 @@ export const ConfigurationsView: React.FC<ConfigurationsViewProps> = ({
                   Configured Material &amp; Process Standards ({state.standards.length})
                 </h3>
                 <p className="text-xs text-slate-500">
-                  Shows base materials, wastage %, and linked consumables deducted automatically during production.
+                  Shows base materials, batch basis weight, and manufacturing wastage % norms.
                 </p>
               </div>
               <button
@@ -1089,7 +1164,6 @@ export const ConfigurationsView: React.FC<ConfigurationsViewProps> = ({
                     <th className="px-4 py-3 font-semibold">Base Material &amp; Process</th>
                     <th className="px-4 py-3 font-semibold text-right">Batch Basis</th>
                     <th className="px-4 py-3 font-semibold text-right">Wastage %</th>
-                    <th className="px-4 py-3 font-semibold">Linked Consumables (Per Standard)</th>
                     <th className="px-4 py-3 font-semibold">Notes</th>
                     <th className="px-4 py-3 font-semibold text-right">Action</th>
                   </tr>
@@ -1097,7 +1171,7 @@ export const ConfigurationsView: React.FC<ConfigurationsViewProps> = ({
                 <tbody className="divide-y divide-slate-100">
                   {state.standards.length === 0 ? (
                     <tr>
-                      <td colSpan={7} className="px-4 py-8 text-center text-slate-500">
+                      <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
                         No Material &amp; Process Standards configured yet. Add a base raw material above and click{' '}
                         <strong>+ Add Standard</strong>.
                       </td>
@@ -1110,10 +1184,6 @@ export const ConfigurationsView: React.FC<ConfigurationsViewProps> = ({
                         stdUsage.totalEntries > 0
                           ? `Referenced in: ${stdUsage.breakdown.join(', ')}`
                           : `Delete ${std.id}`;
-                      const linkedList =
-                        Array.isArray(std.linkedConsumables) && std.linkedConsumables.length > 0
-                          ? std.linkedConsumables
-                          : null;
                       return (
                         <tr key={std.id} className="hover:bg-slate-50">
                           <td className="px-4 py-3 whitespace-nowrap">
@@ -1134,26 +1204,7 @@ export const ConfigurationsView: React.FC<ConfigurationsViewProps> = ({
                           <td className="px-4 py-3 text-right font-mono tabular-nums font-semibold text-slate-900 whitespace-nowrap">
                             {Number(std.wastagePct).toFixed(1)}%
                           </td>
-                          <td className="px-4 py-3 text-slate-700">
-                            {linkedList ? (
-                              <div className="space-y-0.5 text-[11px]">
-                                {linkedList.map(lc => (
-                                  <div key={lc.id} className="font-mono tabular-nums">
-                                    <span className="font-sans font-semibold text-slate-800">{lc.consumableName}:</span>{' '}
-                                    {lc.rateType === 'life_kg'
-                                      ? `1 ${lc.unit} / ${fmtNum(lc.rateValue)} kg`
-                                      : `${fmtNum(lc.rateValue, 2)} ${lc.unit} / ${fmtNum(std.batchBasisKg)} kg`}
-                                  </div>
-                                ))}
-                              </div>
-                            ) : (
-                              <div className="text-[11px] font-mono tabular-nums text-slate-600">
-                                Oil: {fmtNum(std.furnaceOilLtr, 1)} + {fmtNum(std.lubeOilLtr, 2)} Ltr · Tool:{' '}
-                                {fmtNum(std.crucibleLifeKg)} kg
-                              </div>
-                            )}
-                          </td>
-                          <td className="px-4 py-3 text-slate-600 max-w-[200px] truncate" title={std.notes}>
+                          <td className="px-4 py-3 text-slate-600 max-w-[240px] truncate" title={std.notes}>
                             {std.notes || '—'}
                           </td>
                           <td className="px-4 py-3 text-right whitespace-nowrap">
@@ -1244,14 +1295,6 @@ export const ConfigurationsView: React.FC<ConfigurationsViewProps> = ({
             </div>
           )}
 
-          <LiveConsumablesPanel
-            state={state}
-            activeStdId={stdPanelId}
-            onChangeStdId={setStdPanelId}
-            onEditStandard={std => onOpenStandardEditor('edit', std)}
-            onNewStandard={() => onOpenStandardEditor('new')}
-          />
-
           <div className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden">
             <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2">
               <div>
@@ -1259,7 +1302,7 @@ export const ConfigurationsView: React.FC<ConfigurationsViewProps> = ({
                   Configured Material &amp; Process Standards ({state.standards.length})
                 </h3>
                 <p className="text-xs text-slate-500">
-                  Review all configured wastage and consumable norms, or click Review / Edit to adjust any standard.
+                  Review configured base material wastage % and process standards, or click Review / Edit to adjust any standard. Consumables are allocated when physically empty in Production.
                 </p>
               </div>
               <button
@@ -1279,7 +1322,7 @@ export const ConfigurationsView: React.FC<ConfigurationsViewProps> = ({
                     <th className="px-4 py-3 font-semibold">Base Material &amp; Process</th>
                     <th className="px-4 py-3 font-semibold text-right">Batch Basis</th>
                     <th className="px-4 py-3 font-semibold text-right">Wastage %</th>
-                    <th className="px-4 py-3 font-semibold">Linked Consumables (Per Standard)</th>
+                    <th className="px-4 py-3 font-semibold">Notes</th>
                     <th className="px-4 py-3 font-semibold text-right">Action</th>
                   </tr>
                 </thead>
@@ -1298,10 +1341,6 @@ export const ConfigurationsView: React.FC<ConfigurationsViewProps> = ({
                         stdUsage.totalEntries > 0
                           ? `Referenced in: ${stdUsage.breakdown.join(', ')}`
                           : `Delete ${std.id}`;
-                      const linkedList =
-                        Array.isArray(std.linkedConsumables) && std.linkedConsumables.length > 0
-                          ? std.linkedConsumables
-                          : null;
                       return (
                         <tr key={std.id} className="hover:bg-slate-50">
                           <td className="px-4 py-3 whitespace-nowrap">
@@ -1322,24 +1361,8 @@ export const ConfigurationsView: React.FC<ConfigurationsViewProps> = ({
                           <td className="px-4 py-3 text-right font-mono tabular-nums font-semibold text-slate-900 whitespace-nowrap">
                             {Number(std.wastagePct).toFixed(1)}%
                           </td>
-                          <td className="px-4 py-3 text-slate-700">
-                            {linkedList ? (
-                              <div className="space-y-0.5 text-[11px]">
-                                {linkedList.map(lc => (
-                                  <div key={lc.id} className="font-mono tabular-nums">
-                                    <span className="font-sans font-semibold text-slate-800">{lc.consumableName}:</span>{' '}
-                                    {lc.rateType === 'life_kg'
-                                      ? `1 ${lc.unit} / ${fmtNum(lc.rateValue)} kg`
-                                      : `${fmtNum(lc.rateValue, 2)} ${lc.unit} / ${fmtNum(std.batchBasisKg)} kg`}
-                                  </div>
-                                ))}
-                              </div>
-                            ) : (
-                              <div className="text-[11px] font-mono tabular-nums text-slate-600">
-                                Oil: {fmtNum(std.furnaceOilLtr, 1)} + {fmtNum(std.lubeOilLtr, 2)} Ltr · Tool:{' '}
-                                {fmtNum(std.crucibleLifeKg)} kg
-                              </div>
-                            )}
+                          <td className="px-4 py-3 text-slate-600 max-w-[240px] truncate" title={std.notes}>
+                            {std.notes || '—'}
                           </td>
                           <td className="px-4 py-3 text-right whitespace-nowrap">
                             <div className="inline-flex items-center gap-1.5">
@@ -1683,7 +1706,7 @@ export const ConfigurationsView: React.FC<ConfigurationsViewProps> = ({
                   <label className="block text-xs font-semibold text-slate-700 mb-1">Piece Rate (Rs./pc)</label>
                   <NumericInput
                     min={0}
-                    step="0.5"
+                    step="any"
                     value={editDraft.pieceRate ?? 0}
                     onValueChange={v => setEditDraft(d => ({ ...d, pieceRate: v }))}
                     className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-lg"
@@ -2128,7 +2151,7 @@ export const ConfigurationsView: React.FC<ConfigurationsViewProps> = ({
                   <label className="block text-xs font-semibold text-slate-700 mb-1">Piece Rate (Rs./pc)</label>
                   <NumericInput
                     min={0}
-                    step="0.5"
+                    step="any"
                     value={newItemPieceRate}
                     onValueChange={setNewItemPieceRate}
                     className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-lg"

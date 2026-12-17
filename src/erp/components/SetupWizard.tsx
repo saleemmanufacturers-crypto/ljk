@@ -41,7 +41,7 @@ import type {
   OwnershipType,
   ToastType
 } from '../types';
-import { fmtCurr, fmtNum, nextId } from '../utils';
+import { fmtCurr, fmtNum, fmtRate, nextId } from '../utils';
 
 interface SetupWizardProps {
   state: ERPState;
@@ -682,7 +682,7 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
           <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
             <div className="px-5 py-3 border-b border-slate-200 bg-slate-50 flex items-center justify-between">
               <span className="font-bold text-sm text-slate-900">
-                Material &amp; Process Standards — Linking Consumables to Base Materials ({state.standards.length})
+                Material &amp; Process Standards ({state.standards.length})
               </span>
               <button
                 type="button"
@@ -700,7 +700,6 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
                   <tr>
                     <th className="px-4 py-2.5 font-semibold">ID</th>
                     <th className="px-4 py-2.5 font-semibold">Base Material &amp; Process</th>
-                    <th className="px-4 py-2.5 font-semibold">Linked Consumables</th>
                     <th className="px-4 py-2.5 font-semibold text-right">Wastage</th>
                     <th className="px-4 py-2.5 font-semibold text-right">Actions</th>
                   </tr>
@@ -708,16 +707,13 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
                 <tbody className="divide-y divide-slate-100">
                   {state.standards.length === 0 ? (
                     <tr>
-                      <td colSpan={5} className="px-4 py-8 text-center text-slate-400">
-                        No standards configured yet. Add a base raw material above, then click <strong>+ New Standard</strong> to link consumables.
+                      <td colSpan={4} className="px-4 py-8 text-center text-slate-400">
+                        No standards configured yet. Add a base raw material above, then click <strong>+ New Standard</strong> to configure wastage % norms.
                       </td>
                     </tr>
                   ) : (
                     state.standards.map(std => {
                       const usage = getStandardUsageSummary(state, std);
-                      const linked = Array.isArray(std.linkedConsumables) && std.linkedConsumables.length > 0
-                        ? std.linkedConsumables
-                        : null;
                       return (
                         <tr key={std.id} className="hover:bg-slate-50">
                           <td className="px-4 py-2.5 font-mono font-bold text-slatebrand-700 whitespace-nowrap">
@@ -729,11 +725,6 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
                             <div className="text-[11px] text-slate-500">
                               {std.processType} · Basis {fmtNum(std.batchBasisKg)} kg
                             </div>
-                          </td>
-                          <td className="px-4 py-2.5 text-[11px] text-slate-700">
-                            {linked
-                              ? linked.map(lc => `${lc.consumableName} (${lc.rateValue} ${lc.rateType === 'life_kg' ? 'kg life' : lc.unit})`).join(' · ')
-                              : `Oil ${fmtNum(std.furnaceOilLtr, 1)} + ${fmtNum(std.lubeOilLtr, 2)} Ltr · Tool ${fmtNum(std.crucibleLifeKg)} kg`}
                           </td>
                           <td className="px-4 py-2.5 text-right font-mono tabular-nums font-semibold">
                             {Number(std.wastagePct).toFixed(1)}%
@@ -889,7 +880,7 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
                 <label className="block text-xs font-semibold text-slate-700 mb-1">Piece Rate (Rs./pc)</label>
                 <NumericInput
                   min={0}
-                  step="0.5"
+                  step="any"
                   value={itemPieceRate}
                   onValueChange={setItemPieceRate}
                   title="Worker piece-rate wage per manufactured piece"
@@ -1057,7 +1048,7 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
                           <td className="px-4 py-2.5 font-semibold text-slate-900">{it.name}</td>
                           <td className="px-4 py-2.5 text-right font-mono tabular-nums">{fmtNum(it.unitWeightKg, 4)} kg</td>
                           <td className="px-4 py-2.5 text-right font-mono tabular-nums font-semibold text-emerald-700">
-                            {fmtCurr(it.pieceRate || 0)}/pc
+                            {fmtRate(it.pieceRate || 0)}/pc
                           </td>
                           <td className="px-4 py-2.5 text-slate-600">
                             {it.ownershipType} · {it.partyName || 'Any'}

@@ -1,7 +1,9 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDownLeft,
+  ArrowLeft,
   ArrowUpRight,
+  BookOpen,
   Landmark,
   Pencil,
   PlusCircle,
@@ -17,8 +19,8 @@ import {
   updatePaymentEntry,
   updateReceiptEntry
 } from '../actions';
-import { computeFinancials, computeUnitCostBreakdown } from '../engine';
-import type { ERPState, PaymentRecord, ReceiptRecord, ReportId, ToastType } from '../types';
+import { computeFinancials, computeMaterialLedgers, computeUnitCostBreakdown } from '../engine';
+import type { ConfigSubTab, ERPState, PaymentRecord, ReceiptRecord, ReportId, RouteId, ToastType } from '../types';
 import { downloadSpreadsheet, fmtCurr, fmtNum, matchesDateRange, matchesSearch } from '../utils';
 
 export const CashBanksView: React.FC<{
@@ -140,6 +142,24 @@ export const CashBanksView: React.FC<{
       }
     });
 
+    (state.adjustments || []).forEach(adj => {
+      if (adj.targetModule === 'Cash & Banks' && adj.entryKind === 'Cash / Bank Adjustment') {
+        const amt = Number(adj.amountDelta) || 0;
+        if (Math.abs(amt) <= 0.001) return;
+        rows.push({
+          id: adj.id,
+          date: adj.date,
+          source: 'Cash / Bank Adjustment',
+          accountId: adj.targetRef,
+          accountName: accNameMap.get(adj.targetRef) || adj.targetLabel || adj.targetRef,
+          party: adj.postedBy || 'Adjustment Register',
+          description: `${adj.direction} · ${adj.reason}`,
+          direction: amt >= 0 ? 'Inflow' : 'Outflow',
+          amount: Math.abs(amt)
+        });
+      }
+    });
+
     return rows.sort((a, b) => (b.date > a.date ? 1 : b.date < a.date ? -1 : 0));
   }, [state]);
 
@@ -208,7 +228,16 @@ export const CashBanksView: React.FC<{
             {
               field: 'source',
               label: 'Source',
-              options: ['All', 'Customer Receipt', 'Cash Sale', 'Vendor Payment', 'Cash Purchase', 'Expense', 'Payroll']
+              options: [
+                'All',
+                'Customer Receipt',
+                'Cash Sale',
+                'Vendor Payment',
+                'Cash Purchase',
+                'Expense',
+                'Payroll',
+                'Cash / Bank Adjustment'
+              ]
             }
           ]}
           searchPlaceholder="Search ID, account, party, notes..."
@@ -343,6 +372,20 @@ export const CustomersLedgerView: React.FC<{
           credit: Number(r.amount) || 0
         })
       );
+    (state.adjustments || [])
+      .filter(adj => adj.targetModule === 'Customers' && adj.targetRef === activeCustomerObj.name)
+      .forEach(adj => {
+        const amt = Number(adj.amountDelta) || 0;
+        if (Math.abs(amt) <= 0.001) return;
+        entries.push({
+          date: adj.date,
+          ref: adj.id,
+          type: 'Balance Adjustment',
+          details: `${adj.direction} · ${adj.reason}`,
+          debit: amt > 0 ? amt : 0,
+          credit: amt < 0 ? Math.abs(amt) : 0
+        });
+      });
 
     entries.sort((a, b) => (a.date > b.date ? 1 : a.date < b.date ? -1 : 0));
     let running = Number(activeCustomerObj.openingBalance) || 0;
@@ -350,7 +393,7 @@ export const CustomersLedgerView: React.FC<{
       running = running + e.debit - e.credit;
       return { ...e, balance: running };
     });
-  }, [activeCustomerObj, state.sales, state.receipts]);
+  }, [activeCustomerObj, state.sales, state.receipts, state.adjustments]);
 
   const filteredStatement = useMemo(
     () =>
@@ -551,6 +594,20 @@ export const VendorsLedgerView: React.FC<{
           debit: Number(pmt.amount) || 0
         })
       );
+    (state.adjustments || [])
+      .filter(adj => adj.targetModule === 'Vendors' && adj.targetRef === activeVendorObj.name)
+      .forEach(adj => {
+        const amt = Number(adj.amountDelta) || 0;
+        if (Math.abs(amt) <= 0.001) return;
+        entries.push({
+          date: adj.date,
+          ref: adj.id,
+          type: 'Balance Adjustment',
+          details: `${adj.direction} · ${adj.reason}`,
+          credit: amt > 0 ? amt : 0,
+          debit: amt < 0 ? Math.abs(amt) : 0
+        });
+      });
 
     entries.sort((a, b) => (a.date > b.date ? 1 : a.date < b.date ? -1 : 0));
     let running = Number(activeVendorObj.openingBalance) || 0;
@@ -558,7 +615,7 @@ export const VendorsLedgerView: React.FC<{
       running = running + e.credit - e.debit;
       return { ...e, balance: running };
     });
-  }, [activeVendorObj, state.purchases, state.payments]);
+  }, [activeVendorObj, state.purchases, state.payments, state.adjustments]);
 
   const filteredStatement = useMemo(
     () =>
@@ -701,6 +758,469 @@ export const VendorsLedgerView: React.FC<{
           </div>
         </div>
       )}
+    </div>
+  );
+};
+
+export const MaterialsLedgerView: React.FC<{
+  state: ERPState;
+  selectedPoolId?: string;
+  onSelectPoolId?: (poolId: string) => void;
+  returnLabel?: string;
+  onBack?: () => void;
+  onNavigate?: (route: RouteId, subTab?: ConfigSubTab) => void;
+  onNotify: (msg: string, type?: ToastType) => void;
+}> = ({ state, selectedPoolId, onSelectPoolId, returnLabel, onBack, onNavigate, onNotify }) => {
+  const ledgers = useMemo(() => computeMaterialLedgers(state), [state]);
+  const [localPoolId, setLocalPoolId] = useState(selectedPoolId || ledgers[0]?.pool.id || '');
+  const [poolTypeFilter, setPoolTypeFilter] = useState<'All' | 'Raw Material' | 'Consumables'>('All');
+  const [ownershipFilter, setOwnershipFilter] = useState<'All' | 'Own Material' | 'Party Material'>('All');
+  const [summarySearch, setSummarySearch] = useState('');
+  const [entryFilters, setEntryFilters] = useState<Record<string, string>>({
+    dateFrom: '',
+    dateTo: '',
+    sourceType: 'All',
+    search: ''
+  });
+  const statementRef = useRef<HTMLDivElement>(null);
+
+  const activePoolId = selectedPoolId && ledgers.some(l => l.pool.id === selectedPoolId)
+    ? selectedPoolId
+    : ledgers.some(l => l.pool.id === localPoolId)
+      ? localPoolId
+      : ledgers[0]?.pool.id || '';
+
+  useEffect(() => {
+    if (selectedPoolId && ledgers.some(l => l.pool.id === selectedPoolId)) {
+      setLocalPoolId(selectedPoolId);
+    }
+  }, [selectedPoolId, ledgers]);
+
+  const choosePool = (poolId: string, scrollToStatement = false) => {
+    setLocalPoolId(poolId);
+    onSelectPoolId?.(poolId);
+    if (scrollToStatement) {
+      setTimeout(() => {
+        statementRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 30);
+    }
+  };
+
+  const activeLedger = ledgers.find(l => l.pool.id === activePoolId) || null;
+
+  const filteredLedgers = useMemo(() => {
+    return ledgers.filter(l => {
+      if (poolTypeFilter === 'Raw Material' && l.isConsumable) return false;
+      if (poolTypeFilter === 'Consumables' && !l.isConsumable) return false;
+      if (ownershipFilter !== 'All' && l.pool.ownershipType !== ownershipFilter) return false;
+      return matchesSearch(summarySearch, [
+        l.pool.id,
+        l.pool.name,
+        l.pool.partyName,
+        l.pool.standardId,
+        l.isConsumable ? 'Consumable' : 'Raw Material'
+      ]);
+    });
+  }, [ledgers, poolTypeFilter, ownershipFilter, summarySearch]);
+
+  const filteredEntries = useMemo(() => {
+    if (!activeLedger) return [];
+    return activeLedger.entries.filter(e => {
+      if (!matchesDateRange(e.date, entryFilters.dateFrom, entryFilters.dateTo)) return false;
+      if (entryFilters.sourceType !== 'All' && e.sourceType !== entryFilters.sourceType) return false;
+      return matchesSearch(entryFilters.search, [
+        e.ref,
+        e.sourceType,
+        e.partyOrVendor,
+        e.details,
+        e.notes,
+        e.relatedAuditId,
+        e.relatedSaleRef,
+        e.relatedBatchId
+      ]);
+    });
+  }, [activeLedger, entryFilters]);
+
+  const rawLedgers = useMemo(() => ledgers.filter(l => !l.isConsumable), [ledgers]);
+  const consLedgers = useMemo(() => ledgers.filter(l => l.isConsumable), [ledgers]);
+  const unitDecimals = activeLedger?.pool.unit === 'KG' ? 3 : 2;
+  const hasEntryFilter =
+    Boolean(entryFilters.dateFrom) ||
+    Boolean(entryFilters.dateTo) ||
+    entryFilters.sourceType !== 'All' ||
+    Boolean(entryFilters.search.trim());
+
+  const sourceBadgeClass = (src: string) => {
+    switch (src) {
+      case 'Purchase / Inward':
+        return 'bg-emerald-50 text-emerald-800 border-emerald-200';
+      case 'Production Consumption':
+        return 'bg-slate-100 text-slate-800 border-slate-200';
+      case 'Consumable Allocation':
+        return 'bg-amber-100 text-amber-900 border-amber-300';
+      case 'Consumable Usage':
+        return 'bg-amber-50 text-amber-800 border-amber-200';
+      case 'Audit Adjustment':
+        return 'bg-rose-50 text-rose-800 border-rose-200';
+      case 'Physical Reconciliation':
+        return 'bg-indigo-50 text-indigo-800 border-indigo-200';
+      case 'Stock Adjustment':
+        return 'bg-amber-50 text-amber-900 border-amber-200';
+      default:
+        return 'bg-slate-100 text-slate-700 border-slate-200';
+    }
+  };
+
+  if (ledgers.length === 0) {
+    return (
+      <div className="bg-white rounded-xl border border-slate-200 p-8 text-center space-y-3">
+        <BookOpen className="w-8 h-8 text-slate-400 mx-auto" />
+        <h3 className="text-sm font-bold text-slate-900">No Material or Consumable Stock Pools Yet</h3>
+        <p className="text-xs text-slate-500 max-w-md mx-auto">
+          Add a Base Raw Material or Process Consumable pool in Raw Materials (or record a Purchase / Inward) to view
+          its running-balance stock ledger.
+        </p>
+        {onNavigate && (
+          <button
+            type="button"
+            onClick={() => onNavigate('raw_materials')}
+            className="px-4 py-2 text-xs font-semibold text-white bg-slatebrand-700 hover:bg-slatebrand-800 rounded-lg"
+          >
+            Go to Raw Materials &amp; Stock Pools
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-6">
+      {/* Top Context & Quick Switcher */}
+      <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
+          {onBack && (
+            <button
+              type="button"
+              onClick={onBack}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg border border-slate-200 transition"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>Back to {returnLabel || 'Materials'}</span>
+            </button>
+          )}
+          <div>
+            <label className="block text-[10px] font-semibold uppercase tracking-wide text-slate-500 mb-0.5">
+              Select Material / Consumable Pool Ledger
+            </label>
+            <select
+              value={activePoolId}
+              onChange={e => choosePool(e.target.value)}
+              className="min-w-[260px] px-3 py-1.5 text-xs font-semibold border border-slate-300 rounded-lg bg-white text-slate-900"
+            >
+              {rawLedgers.length > 0 && (
+                <optgroup label="Base Raw Material Stock Pools">
+                  {rawLedgers.map(l => (
+                    <option key={l.pool.id} value={l.pool.id}>
+                      {l.pool.name} ({l.pool.id} · {l.pool.ownershipType === 'Party Material' ? l.pool.partyName : 'Own'}) — Bal:{' '}
+                      {fmtNum(l.closingQty, l.pool.unit === 'KG' ? 2 : 2)} {l.pool.unit}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              {consLedgers.length > 0 && (
+                <optgroup label="Process Consumables & Tooling Pools">
+                  {consLedgers.map(l => (
+                    <option key={l.pool.id} value={l.pool.id}>
+                      {l.pool.name} ({l.pool.id} · Consumable) — Bal: {fmtNum(l.closingQty, 2)} {l.pool.unit}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+            </select>
+          </div>
+        </div>
+      </div>
+
+      {/* Selected Pool Stock Ledger Statement */}
+      {activeLedger && (
+        <div ref={statementRef} className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden">
+          <div
+            className={`px-5 py-4 border-b flex flex-wrap items-center justify-between gap-3 ${
+              activeLedger.isConsumable ? 'bg-amber-50/70 border-amber-200' : 'bg-slate-50 border-slate-200'
+            }`}
+          >
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-mono text-xs font-bold px-2 py-0.5 rounded bg-slate-800 text-white">
+                  {activeLedger.pool.id}
+                </span>
+                <h2 className="text-base font-bold text-slate-900">{activeLedger.pool.name} — Stock Ledger</h2>
+                <span
+                  className={`px-2 py-0.5 rounded text-[11px] font-semibold border ${
+                    activeLedger.isConsumable
+                      ? 'bg-amber-100 text-amber-900 border-amber-300'
+                      : activeLedger.pool.ownershipType === 'Party Material'
+                        ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                        : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                  }`}
+                >
+                  {activeLedger.isConsumable
+                    ? 'Process Consumable / Tooling'
+                    : `${activeLedger.pool.ownershipType} · ${activeLedger.pool.partyName}`}
+                </span>
+                {activeLedger.pool.standardId && (
+                  <span className="text-[11px] font-mono text-slatebrand-700 bg-white px-2 py-0.5 rounded border border-slate-200">
+                    {activeLedger.pool.standardId}
+                  </span>
+                )}
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 rounded-lg border border-slate-300 no-print"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>Print</span>
+              </button>
+              <ExportButtons
+                onExport={fmt =>
+                  downloadSpreadsheet(
+                    `Material_Ledger_${activeLedger.pool.id}_${activeLedger.pool.name.replace(/\s+/g, '_')}`,
+                    `${activeLedger.pool.id} Ledger`,
+                    [
+                      'Date',
+                      'Ref',
+                      'Source',
+                      'Party / Operator',
+                      'Particulars',
+                      'Notes',
+                      `Inward (+ ${activeLedger.pool.unit})`,
+                      `Outward (- ${activeLedger.pool.unit})`,
+                      `Balance (${activeLedger.pool.unit})`
+                    ],
+                    [
+                      [
+                        activeLedger.openingDate,
+                        'OPEN',
+                        'Opening Balance',
+                        activeLedger.pool.partyName,
+                        `Opening Stock (${activeLedger.pool.name})`,
+                        '',
+                        0,
+                        0,
+                        activeLedger.openingQty
+                      ],
+                      ...filteredEntries.map(r => [
+                        r.date,
+                        r.ref,
+                        r.sourceType,
+                        r.partyOrVendor,
+                        r.details,
+                        r.notes,
+                        r.inQty,
+                        r.outQty,
+                        r.runningBalance
+                      ])
+                    ],
+                    fmt,
+                    m => onNotify(m, 'success')
+                  )
+                }
+              />
+            </div>
+          </div>
+
+          {/* Movement Source Summary Strip */}
+          <div className="grid grid-cols-2 sm:grid-cols-5 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 bg-slate-50/50 border-b border-slate-200 text-xs">
+            <div className="p-3">
+              <div className="text-[11px] font-semibold text-slate-500">Opening Balance</div>
+              <div className="font-mono tabular-nums font-bold text-slate-900 mt-0.5">
+                {fmtNum(activeLedger.openingQty, unitDecimals)} {activeLedger.pool.unit}
+              </div>
+              <div className="text-[10px] text-slate-500">{activeLedger.openingDate}</div>
+            </div>
+            <div className="p-3">
+              <div className="text-[11px] font-semibold text-slate-500">Purchases / Inward</div>
+              <div className="font-mono tabular-nums font-bold text-emerald-700 mt-0.5">
+                +{fmtNum(activeLedger.purchaseInQty, unitDecimals)} {activeLedger.pool.unit}
+              </div>
+            </div>
+            <div className="p-3">
+              <div className="text-[11px] font-semibold text-slate-500">
+                {activeLedger.isConsumable ? 'Consumables Consumed' : 'Production Melted / Used'}
+              </div>
+              <div className="font-mono tabular-nums font-bold text-slate-800 mt-0.5">
+                -{fmtNum(activeLedger.prodOutQty + activeLedger.consumableOutQty, unitDecimals)} {activeLedger.pool.unit}
+              </div>
+            </div>
+            <div className="p-3">
+              <div className="text-[11px] font-semibold text-slate-500">Sale Audit Adjustments</div>
+              <div
+                className={`font-mono tabular-nums font-bold mt-0.5 ${
+                  activeLedger.auditNetQty > 0
+                    ? 'text-emerald-700'
+                    : activeLedger.auditNetQty < 0
+                      ? 'text-rose-700'
+                      : 'text-slate-600'
+                }`}
+              >
+                {activeLedger.auditNetQty > 0 ? '+' : ''}
+                {fmtNum(activeLedger.auditNetQty, unitDecimals)} {activeLedger.pool.unit}
+              </div>
+              {(activeLedger.auditInQty > 0 || activeLedger.auditOutQty > 0) && (
+                <div className="text-[10px] text-slate-500 font-mono">
+                  +{fmtNum(activeLedger.auditInQty, 2)} / -{fmtNum(activeLedger.auditOutQty, 2)}
+                </div>
+              )}
+            </div>
+            <div className="p-3">
+              <div className="text-[11px] font-semibold text-slate-500">Recon / Adj &amp; Closing</div>
+              <div className="font-mono tabular-nums font-bold text-slate-900 mt-0.5">
+                {fmtNum(activeLedger.closingQty, unitDecimals)} {activeLedger.pool.unit}
+              </div>
+              <div className="text-[10px] text-slate-500 font-mono">
+                {activeLedger.pool.ownershipType === 'Own Material' && (
+                  <span className="font-semibold text-slate-700">Val: {fmtCurr(activeLedger.bookValue)} · </span>
+                )}
+                Recon: {activeLedger.recNetQty > 0 ? '+' : ''}
+                {fmtNum(activeLedger.recNetQty, 2)} · Adj: {activeLedger.adjNetQty > 0 ? '+' : ''}
+                {fmtNum(activeLedger.adjNetQty, 2)} {activeLedger.pool.unit}
+              </div>
+            </div>
+          </div>
+
+          <FilterBar
+            filterState={entryFilters}
+            onChange={(f, v) => setEntryFilters(prev => ({ ...prev, [f]: v }))}
+            onReset={() => setEntryFilters({ dateFrom: '', dateTo: '', sourceType: 'All', search: '' })}
+            selects={[
+              {
+                field: 'sourceType',
+                label: 'Movement Type',
+                options: [
+                  'All',
+                  'Purchase / Inward',
+                  'Production Consumption',
+                  'Consumable Allocation',
+                  'Consumable Usage',
+                  'Audit Adjustment',
+                  'Physical Reconciliation',
+                  'Stock Adjustment'
+                ]
+              }
+            ]}
+            searchPlaceholder="Search audit ID, sale ref, batch ID, vendor/party, or notes..."
+            totalCount={activeLedger.entries.length}
+            filteredCount={filteredEntries.length}
+          />
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs text-left">
+              <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
+                <tr>
+                  <th className="px-4 py-2.5 font-semibold">Date / Ref</th>
+                  <th className="px-4 py-2.5 font-semibold">Source</th>
+                  <th className="px-4 py-2.5 font-semibold">Particulars &amp; Trace</th>
+                  <th className="px-4 py-2.5 font-semibold text-right">Inward (+)</th>
+                  <th className="px-4 py-2.5 font-semibold text-right">Outward (-)</th>
+                  <th className="px-4 py-2.5 font-semibold text-right">Running Balance</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {!hasEntryFilter && (
+                  <tr className="bg-slate-50/70">
+                    <td className="px-4 py-2.5 whitespace-nowrap">
+                      <span className="font-mono font-bold text-slate-700">OPEN</span>
+                      <span className="text-slate-500 ml-2">{activeLedger.openingDate}</span>
+                    </td>
+                    <td className="px-4 py-2.5">
+                      <span className="px-2 py-0.5 rounded border border-slate-200 bg-white text-[11px] font-semibold text-slate-700">
+                        Opening Balance
+                      </span>
+                    </td>
+                    <td className="px-4 py-2.5 text-slate-700 font-medium">
+                      Opening Stock ({activeLedger.pool.name})
+                    </td>
+                    <td className="px-4 py-2.5 text-right font-mono tabular-nums text-slate-400">—</td>
+                    <td className="px-4 py-2.5 text-right font-mono tabular-nums text-slate-400">—</td>
+                    <td className="px-4 py-2.5 text-right font-mono tabular-nums font-bold text-slate-900">
+                      {fmtNum(activeLedger.openingQty, unitDecimals)} {activeLedger.pool.unit}
+                    </td>
+                  </tr>
+                )}
+
+                {filteredEntries.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="px-4 py-8 text-center text-slate-400">
+                      {activeLedger.entries.length === 0
+                        ? 'No stock movements recorded for this pool yet beyond its Opening Balance.'
+                        : 'No ledger movements match the selected filters.'}
+                    </td>
+                  </tr>
+                ) : (
+                  filteredEntries.map(e => (
+                    <tr
+                      key={e.id}
+                      className={`hover:bg-slate-50 ${
+                        e.sourceType === 'Audit Adjustment' ? 'bg-rose-50/25' : ''
+                      }`}
+                    >
+                      <td className="px-4 py-2.5 whitespace-nowrap align-top">
+                        <div className="font-mono font-bold text-slatebrand-700">{e.ref}</div>
+                        <div className="text-[11px] text-slate-500">{e.date}</div>
+                      </td>
+                      <td className="px-4 py-2.5 whitespace-nowrap align-top">
+                        <span
+                          className={`inline-block px-2 py-0.5 rounded border text-[11px] font-semibold ${sourceBadgeClass(
+                            e.sourceType
+                          )}`}
+                        >
+                          {e.sourceType}
+                        </span>
+                      </td>
+                      <td className="px-4 py-2.5 align-top">
+                        <div className="font-semibold text-slate-900">{e.details}</div>
+                        <div className="text-[11px] text-slate-500 mt-0.5">
+                          Party/Owner: <span className="font-medium text-slate-700">{e.partyOrVendor}</span>
+                          {e.notes ? ` · ${e.notes}` : ''}
+                        </div>
+                      </td>
+                      <td className="px-4 py-2.5 text-right font-mono tabular-nums font-semibold text-emerald-700 whitespace-nowrap align-top">
+                        {e.inQty > 0 ? `+${fmtNum(e.inQty, unitDecimals)} ${e.unit}` : '—'}
+                      </td>
+                      <td className="px-4 py-2.5 text-right font-mono tabular-nums font-semibold text-rose-700 whitespace-nowrap align-top">
+                        {e.outQty > 0 ? `-${fmtNum(e.outQty, unitDecimals)} ${e.unit}` : '—'}
+                      </td>
+                      <td className="px-4 py-2.5 text-right font-mono tabular-nums font-bold text-slate-900 whitespace-nowrap align-top">
+                        {fmtNum(e.runningBalance, unitDecimals)} {e.unit}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+              <tfoot className="bg-slate-50 border-t border-slate-200 font-bold text-slate-900">
+                <tr>
+                  <td colSpan={3} className="px-4 py-2.5 text-right text-xs">
+                    {hasEntryFilter ? 'Filtered Movement Totals / Current Closing Stock:' : 'Closing Stock Balance:'}
+                  </td>
+                  <td className="px-4 py-2.5 text-right font-mono tabular-nums text-emerald-700">
+                    +{fmtNum(filteredEntries.reduce((s, r) => s + r.inQty, 0), unitDecimals)} {activeLedger.pool.unit}
+                  </td>
+                  <td className="px-4 py-2.5 text-right font-mono tabular-nums text-rose-700">
+                    -{fmtNum(filteredEntries.reduce((s, r) => s + r.outQty, 0), unitDecimals)} {activeLedger.pool.unit}
+                  </td>
+                  <td className="px-4 py-2.5 text-right font-mono tabular-nums text-slate-900">
+                    {fmtNum(activeLedger.closingQty, unitDecimals)} {activeLedger.pool.unit}
+                  </td>
+                </tr>
+              </tfoot>
+            </table>
+          </div>
+        </div>
+      )}
+
     </div>
   );
 };
@@ -1527,7 +2047,7 @@ export const ReportsView: React.FC<{
               <tr><td className="px-5 py-2.5 pl-8 text-slate-600">Own Material Sales Revenue</td><td className="px-5 py-2.5 text-right font-mono">{fmtCurr(fin.ownMaterialRevenue)}</td></tr>
               <tr className="bg-slate-50 font-bold text-slate-800"><td className="px-5 py-2.5">Cost of Goods Manufactured &amp; Sold (COGS)</td><td className="px-5 py-2.5 text-right font-mono">{fmtCurr(fin.totalCOGS)}</td></tr>
               <tr><td className="px-5 py-2.5 pl-8 text-slate-600">Own Metal Consumed</td><td className="px-5 py-2.5 text-right font-mono">{fmtCurr(fin.ownMetalConsumedCost)}</td></tr>
-              <tr><td className="px-5 py-2.5 pl-8 text-slate-600">Furnace Oil, Lube Oil &amp; Crucibles</td><td className="px-5 py-2.5 text-right font-mono">{fmtCurr(fin.productionConsumablesCost)}</td></tr>
+              <tr><td className="px-5 py-2.5 pl-8 text-slate-600">Consumables Allocated &amp; Used</td><td className="px-5 py-2.5 text-right font-mono">{fmtCurr(fin.productionConsumablesCost)}</td></tr>
               <tr><td className="px-5 py-2.5 pl-8 text-slate-600">Physical Stock / Dip-Stick Variance Adj.</td><td className="px-5 py-2.5 text-right font-mono">{fmtCurr(fin.consumptionVarianceCost)}</td></tr>
               <tr><td className="px-5 py-2.5 pl-8 text-slate-600">Direct Production Labor (Paid)</td><td className="px-5 py-2.5 text-right font-mono">{fmtCurr(fin.directLaborTotal)}</td></tr>
               <tr><td className="px-5 py-2.5 pl-8 text-slate-600">Factory Overheads (Allocatable)</td><td className="px-5 py-2.5 text-right font-mono">{fmtCurr(fin.factoryOverheadTotal)}</td></tr>
@@ -1606,6 +2126,58 @@ export const ReportsView: React.FC<{
         <div className="space-y-6">
           <LiveConsumablesPanel state={state} activeStdId={stdId} onChangeStdId={setStdId} />
           <div className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 bg-amber-50/70 font-bold text-sm text-slate-900">
+              Consumable Consumption &amp; Weight Allocations ({(state.consumableAllocations || []).length})
+            </div>
+            {(state.consumableAllocations || []).length === 0 ? (
+              <div className="p-6 text-center text-xs text-slate-500">
+                No period consumable allocations recorded yet. Post consumable usage in Production → Consumable Consumption &amp; Allocation.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-left">
+                  <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
+                    <tr>
+                      <th className="px-4 py-3 font-semibold">Alloc ID / Date</th>
+                      <th className="px-4 py-3 font-semibold">Consumable</th>
+                      <th className="px-4 py-3 font-semibold">Period</th>
+                      <th className="px-4 py-3 font-semibold text-right">Qty Consumed</th>
+                      <th className="px-4 py-3 font-semibold text-right">Weight Basis</th>
+                      <th className="px-4 py-3 font-semibold text-right">Rate (/kg)</th>
+                      <th className="px-4 py-3 font-semibold text-right">Total Cost</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {(state.consumableAllocations || []).map(a => (
+                      <tr key={a.id}>
+                        <td className="px-4 py-3">
+                          <span className="font-mono font-bold text-amber-800">{a.id}</span>
+                          <span className="text-slate-500 ml-2">{a.entryDate}</span>
+                        </td>
+                        <td className="px-4 py-3 font-semibold">{a.poolName}</td>
+                        <td className="px-4 py-3 font-mono text-slate-600">
+                          {a.periodFrom} → {a.periodTo} ({(a.batchAllocations || []).length} batches)
+                        </td>
+                        <td className="px-4 py-3 text-right font-mono font-semibold">
+                          {fmtNum(a.qtyConsumed, 2)} {a.unit}
+                        </td>
+                        <td className="px-4 py-3 text-right font-mono">
+                          {fmtNum(a.totalBasisWeightKg, 1)} kg
+                        </td>
+                        <td className="px-4 py-3 text-right font-mono">
+                          {fmtNum(a.actualRatePerKg, 4)} {a.unit}/kg
+                        </td>
+                        <td className="px-4 py-3 text-right font-mono font-bold text-slate-900">
+                          {fmtCurr(a.totalCost)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+          <div className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden">
             <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50 font-bold text-sm text-slate-900">
               Batch Wastage &amp; Oil Variance Log
             </div>
@@ -1616,8 +2188,8 @@ export const ReportsView: React.FC<{
                     <th className="px-4 py-3 font-semibold">Batch / Item</th>
                     <th className="px-4 py-3 font-semibold text-right">Raw Used</th>
                     <th className="px-4 py-3 font-semibold text-right">Wastage % (Std)</th>
-                    <th className="px-4 py-3 font-semibold text-right">Furnace Oil (Std)</th>
-                    <th className="px-4 py-3 font-semibold text-right">Lube Oil (Std)</th>
+                    <th className="px-4 py-3 font-semibold text-right">Legacy Batch Oil (Std)</th>
+                    <th className="px-4 py-3 font-semibold text-right">Legacy Lube (Std)</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">

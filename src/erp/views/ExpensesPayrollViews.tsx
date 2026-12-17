@@ -1,17 +1,18 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { BellRing, CalendarClock, CheckCircle2, Pencil, Plus, PlusCircle, Receipt, Trash2, Users, X } from 'lucide-react';
+import { BellRing, CalendarClock, CheckCircle2, ChevronDown, ChevronUp, Lock, Pencil, Plus, PlusCircle, Receipt, Trash2, Users, X } from 'lucide-react';
 import { EmptySetupBanner, ExportButtons, FilterBar, NumericInput } from '../components/SharedUI';
 import {
-  approvePendingPayroll,
+  approveCollectivePendingPayroll,
+  dismissCollectivePendingPayroll,
   dismissPendingPayroll,
   postExpenseEntry,
   postManualPayroll,
   updateExpenseEntry,
   updatePayrollEntry
 } from '../actions';
-import { computeExpenseAllocations, computeFinancials } from '../engine';
+import { computeExpenseAllocations, computeFinancials, groupPendingPayrollsByOperator, type PendingPayrollOperatorGroup } from '../engine';
 import type { ConfigSubTab, ERPState, ExpenseRecord, PayrollRecord, RouteId, ToastType } from '../types';
-import { computePrevMonthSameDay, downloadSpreadsheet, fmtCurr, fmtNum, matchesDateRange, matchesSearch } from '../utils';
+import { computePrevMonthSameDay, downloadSpreadsheet, fmtCurr, fmtNum, fmtRate, matchesDateRange, matchesSearch } from '../utils';
 
 interface ExpensesViewProps {
   state: ERPState;
@@ -775,14 +776,26 @@ export const PayrollView: React.FC<{
   const [advanceDeduction, setAdvanceDeduction] = useState('');
   const [accountId, setAccountId] = useState('');
 
-  // Draft overrides for Pending Approval queue items
-  const [pendingDrafts, setPendingDrafts] = useState<
-    Record<string, { date: string; employeeId: string; rate: number; advanceDeduction: number; accountId: string }>
+  // Draft overrides for Collective Pending Operator Payables
+  const [groupDrafts, setGroupDrafts] = useState<
+    Record<
+      string,
+      {
+        paymentDate: string;
+        assignEmployeeId: string;
+        advanceDeduction: number;
+        accountId: string;
+        batchRates: Record<string, number>;
+      }
+    >
   >({});
+  const [expandedPendingGroups, setExpandedPendingGroups] = useState<Record<string, boolean>>({});
   const [editPayrollDraft, setEditPayrollDraft] = useState<{
     id: string;
     date: string;
     employeeId: string;
+    employeeName: string;
+    isProductionDerived: boolean;
     batchRef: string;
     qtyOrDays: number;
     rate: number;
@@ -803,6 +816,7 @@ export const PayrollView: React.FC<{
     () => state.payrolls.filter(p => p.paymentStatus === 'Pending Approval'),
     [state.payrolls]
   );
+  const pendingGroups = useMemo(() => groupPendingPayrollsByOperator(state), [state]);
   const postedPayrolls = useMemo(() => state.payrolls.filter(p => p.paymentStatus === 'Paid'), [state.payrolls]);
 
   const [pieceItemCode, setPieceItemCode] = useState('');
@@ -882,56 +896,42 @@ export const PayrollView: React.FC<{
     setShowPayrollForm(false);
   };
 
-  const getDraft = (p: ERPState['payrolls'][number]) => {
-    const existing = pendingDrafts[p.id];
-    if (existing) return existing;
-    const matchedEmp =
-      state.employees.find(e => e.id === p.employeeId || e.name === p.employeeName) || state.employees[0];
-    const matchedItem = p.itemCode ? state.items.find(i => i.code === p.itemCode) : undefined;
-    const resolvedRate =
-      Number(p.rate) > 0
-        ? p.rate
-        : matchedEmp?.wageType === 'Piece-Rate'
-          ? Number(matchedItem?.pieceRate) || matchedEmp?.defaultRate || 0
-          : matchedEmp?.defaultRate || Number(matchedItem?.pieceRate) || 0;
+  const getGroupDraft = (grp: PendingPayrollOperatorGroup) => {
+    const existing = groupDrafts[grp.groupKey];
+    const defaultAccount = state.accounts[0]?.id || '';
+    if (existing) {
+      return {
+        ...existing,
+        accountId: existing.accountId || defaultAccount
+      };
+    }
+    const batchRates: Record<string, number> = {};
+    grp.items.forEach(item => {
+      batchRates[item.payroll.id] = item.resolvedRate;
+    });
     return {
-      date: p.date,
-      employeeId: matchedEmp?.id || p.employeeId || '',
-      rate: resolvedRate,
-      advanceDeduction: p.advanceDeduction || 0,
-      accountId: p.accountId || state.accounts[0]?.id || ''
+      paymentDate: grp.dateTo || today,
+      assignEmployeeId: grp.employeeId || '',
+      advanceDeduction: 0,
+      accountId: grp.items[0]?.payroll.accountId || defaultAccount,
+      batchRates
     };
   };
 
-  const handleApprovePending = (p: ERPState['payrolls'][number]) => {
-    const d = getDraft(p);
+  const handleApproveCollectiveGroup = (grp: PendingPayrollOperatorGroup) => {
+    const d = getGroupDraft(grp);
+    const targetEmpId = grp.isOperatorRecorded ? grp.employeeId : d.assignEmployeeId;
     let errMsg = '';
-    let empName = '';
+    let empName = grp.employeeName;
     let finalNet = 0;
+    let batchCount = grp.items.length;
 
     setState(prev => {
-      let workingState = prev;
-      if (d.date && d.date !== p.date) {
-        const upd = updatePayrollEntry(prev, {
-          id: p.id,
-          date: d.date,
-          employeeId: d.employeeId,
-          batchRef: p.batchRef,
-          qtyOrDays: Number(p.qtyOrDays) || 1,
-          rate: Number(d.rate) || 0,
-          advanceDeduction: Number(d.advanceDeduction) || 0,
-          accountId: d.accountId
-        });
-        if (!upd.ok) {
-          errMsg = upd.error;
-          return prev;
-        }
-        workingState = upd.state;
-      }
-      const res = approvePendingPayroll(workingState, {
-        payId: p.id,
-        employeeId: d.employeeId,
-        rate: Number(d.rate) || 0,
+      const res = approveCollectivePendingPayroll(prev, {
+        payIds: grp.payIds,
+        paymentDate: d.paymentDate || grp.dateTo || today,
+        employeeId: targetEmpId,
+        batchRates: d.batchRates,
         advanceDeduction: Number(d.advanceDeduction) || 0,
         accountId: d.accountId
       });
@@ -941,6 +941,7 @@ export const PayrollView: React.FC<{
       }
       empName = res.employeeName;
       finalNet = res.netPayable;
+      batchCount = res.batchCount;
       return res.state;
     });
 
@@ -949,12 +950,25 @@ export const PayrollView: React.FC<{
       return;
     }
 
-    onNotify(`Pending wage referral ${p.id} approved & paid (${fmtCurr(finalNet)} to ${empName}).`, 'success');
+    setGroupDrafts(prev => {
+      const copy = { ...prev };
+      delete copy[grp.groupKey];
+      return copy;
+    });
+    onNotify(
+      `Collective wage payment posted for ${empName} (${batchCount} batch${batchCount === 1 ? '' : 'es'}, Net Paid: ${fmtCurr(finalNet)}).`,
+      'success'
+    );
   };
 
-  const handleDismissPending = (payId: string) => {
+  const handleDismissPendingLine = (payId: string) => {
     setState(prev => dismissPendingPayroll(prev, payId));
     onNotify(`Dismissed pending wage referral ${payId}.`, 'info');
+  };
+
+  const handleDismissPendingGroup = (grp: PendingPayrollOperatorGroup) => {
+    setState(prev => dismissCollectivePendingPayroll(prev, grp.payIds));
+    onNotify(`Dismissed ${grp.payIds.length} pending batch referral(s) for ${grp.employeeName}.`, 'info');
   };
 
   const filteredPayrolls = useMemo(() => {
@@ -992,139 +1006,351 @@ export const PayrollView: React.FC<{
 
   return (
     <div className="space-y-6">
-      {pendingApprovals.length > 0 && (
+      {pendingGroups.length > 0 && (
         <div className="bg-amber-50 border border-amber-300 rounded-xl shadow-xs overflow-hidden">
-          <div className="px-5 py-3.5 border-b border-amber-200 flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <BellRing className="w-4 h-4 text-amber-700" />
+          <div className="px-5 py-3.5 border-b border-amber-200 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <BellRing className="w-4 h-4 text-amber-700 shrink-0" />
               <div>
                 <h3 className="text-sm font-bold text-amber-950">
-                  Pending Wages Approval Queue ({pendingApprovals.length} Production Batch Referrals)
+                  Pending Operator Payables ({pendingGroups.length} Operator{pendingGroups.length === 1 ? '' : 's'} · {pendingApprovals.length} Production Batch{pendingApprovals.length === 1 ? '' : 'es'})
                 </h3>
                 <p className="text-xs text-amber-900">
-                  Verify operator, piece-rate, and advance deduction before posting to cash &amp; COGS labor.
+                  Production batches for each operator are combined into one collective payable. Review loan balance, deduct loan if needed, and post.
                 </p>
               </div>
             </div>
           </div>
-          <div className="divide-y divide-amber-200/80 bg-white">
-            {pendingApprovals.map(p => {
-              const d = getDraft(p);
-              const previewGross = Number(p.qtyOrDays) * (Number(d.rate) || 0);
-              const previewNet = Math.max(0, previewGross - (Number(d.advanceDeduction) || 0));
+
+          <div className="divide-y divide-amber-200 bg-white">
+            {pendingGroups.map(grp => {
+              const d = getGroupDraft(grp);
+              const effectiveEmp = grp.isOperatorRecorded
+                ? grp.employee
+                : state.employees.find(e => e.id === d.assignEmployeeId) || null;
+              const liveLoanBalance = effectiveEmp ? Number(effectiveEmp.loanBalance) || 0 : 0;
+
+              const collectiveGross = Number(
+                grp.items
+                  .reduce((sum, item) => {
+                    const r =
+                      d.batchRates[item.payroll.id] !== undefined
+                        ? Number(d.batchRates[item.payroll.id]) || 0
+                        : item.resolvedRate;
+                    return sum + (Number(item.payroll.qtyOrDays) || 0) * r;
+                  }, 0)
+                  .toFixed(2)
+              );
+
+              const maxDeductible = Number(Math.min(liveLoanBalance, collectiveGross).toFixed(2));
+              const enteredAdvDed = Math.max(0, Number(d.advanceDeduction) || 0);
+              const clampedAdvDed = Number(Math.min(enteredAdvDed, maxDeductible).toFixed(2));
+              const netPayablePreview = Number(Math.max(0, collectiveGross - clampedAdvDed).toFixed(2));
+              const remainingLoanAfter = Number(Math.max(0, liveLoanBalance - clampedAdvDed).toFixed(2));
+              const isExpanded = Boolean(expandedPendingGroups[grp.groupKey]);
+
               return (
-                <div key={p.id} className="p-4 flex flex-wrap items-end justify-between gap-3 text-xs">
-                  <div className="min-w-[200px]">
-                    <div className="font-mono font-bold text-slatebrand-700">
-                      {p.id} · Batch {p.batchRef || 'Manual'} ({p.date})
+                <div key={grp.groupKey} className="p-4 sm:p-5 space-y-4 text-xs">
+                  {/* Collective Operator Header & Summary */}
+                  <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-extrabold text-slate-900">
+                          {grp.employeeName}
+                        </span>
+                        <span className="text-slate-400" aria-hidden="true">·</span>
+                        <span className="font-medium text-slate-700">
+                          {effectiveEmp?.wageType || grp.wageType}
+                        </span>
+                        <span className="text-slate-400" aria-hidden="true">·</span>
+                        <span className="text-slate-600">{grp.machine}</span>
+                        {grp.isOperatorRecorded && (
+                          <>
+                            <span className="text-slate-400" aria-hidden="true">·</span>
+                            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500">
+                              <Lock className="w-3 h-3" />
+                              <span>Recorded in Production</span>
+                            </span>
+                          </>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-3 text-slate-600 tabular-nums">
+                        <span>
+                          Batches: <strong className="text-slate-900">{grp.items.length}</strong> (
+                          <span className="font-mono text-slatebrand-700">
+                            {grp.batchRefs.slice(0, 5).join(', ')}
+                            {grp.batchRefs.length > 5 ? ` +${grp.batchRefs.length - 5} more` : ''}
+                          </span>
+                          )
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span>
+                          Dates:{' '}
+                          <span className="font-mono">
+                            {grp.dateFrom === grp.dateTo ? grp.dateFrom : `${grp.dateFrom} → ${grp.dateTo}`}
+                          </span>
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span>
+                          Total Qty:{' '}
+                          <strong className="font-mono text-slate-900">
+                            {fmtNum(grp.totalQtyOrDays)} {effectiveEmp?.wageType === 'Piece-Rate' ? 'pcs' : 'units'}
+                          </strong>
+                        </span>
+                      </div>
+
+                      {grp.uniqueItemNames.length > 0 && (
+                        <div className="text-[11px] text-slate-500">
+                          Items: {grp.uniqueItemNames.join(', ')}
+                        </div>
+                      )}
                     </div>
-                    <div className="font-semibold text-slate-900 mt-0.5">
-                      {p.itemName || p.machine} — {fmtNum(p.qtyOrDays)} pcs
+
+                    {/* Loan & Collective Gross Summary */}
+                    <div className="flex flex-wrap items-center gap-3 shrink-0">
+                      <div
+                        className={`px-3 py-2 rounded-lg border tabular-nums ${
+                          liveLoanBalance > 0
+                            ? 'bg-amber-50 border-amber-200 text-amber-950'
+                            : 'bg-slate-50 border-slate-200 text-slate-700'
+                        }`}
+                      >
+                        <div className="text-[11px] text-slate-500">Operator Loan Balance</div>
+                        <div className="text-sm font-mono font-bold">
+                          {fmtCurr(liveLoanBalance)}
+                        </div>
+                      </div>
+
+                      <div className="px-3 py-2 rounded-lg bg-slate-50 border border-slate-200 tabular-nums">
+                        <div className="text-[11px] text-slate-500">Collective Gross ({grp.items.length} batches)</div>
+                        <div className="text-sm font-mono font-bold text-slate-900">
+                          {fmtCurr(collectiveGross)}
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedPendingGroups(prev => ({ ...prev, [grp.groupKey]: !isExpanded }))
+                        }
+                        className="inline-flex items-center gap-1 px-3 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap"
+                      >
+                        {isExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                        <span>{isExpanded ? 'Hide Batches' : `View ${grp.items.length} Batches`}</span>
+                      </button>
                     </div>
-                    <div className="text-slate-500">Machine: {p.machine}</div>
                   </div>
 
-                  <div className="flex flex-wrap items-end gap-2.5">
-                    <div>
-                      <label className="block text-[11px] font-semibold text-slate-600 mb-1">Date</label>
-                      <input
-                        type="date"
-                        value={d.date}
-                        onChange={e =>
-                          setPendingDrafts(prev => ({ ...prev, [p.id]: { ...d, date: e.target.value } }))
-                        }
-                        className="px-2 py-1.5 border border-slate-300 rounded-lg bg-white"
-                      />
+                  {/* Settlement Action Row */}
+                  <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 flex flex-wrap items-end justify-between gap-3">
+                    <div className="flex flex-wrap items-end gap-3">
+                      {!grp.isOperatorRecorded && (
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                            Assign Operator
+                          </label>
+                          <select
+                            value={d.assignEmployeeId}
+                            onChange={e =>
+                              setGroupDrafts(prev => ({
+                                ...prev,
+                                [grp.groupKey]: { ...d, assignEmployeeId: e.target.value, advanceDeduction: 0 }
+                              }))
+                            }
+                            className="px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                          >
+                            <option value="">-- Assign Operator --</option>
+                            {state.employees.map(emp => (
+                              <option key={emp.id} value={emp.id}>
+                                {emp.name} (Loan: {fmtCurr(emp.loanBalance)})
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-700 mb-1">Payment Date</label>
+                        <input
+                          type="date"
+                          value={d.paymentDate}
+                          onChange={e =>
+                            setGroupDrafts(prev => ({
+                              ...prev,
+                              [grp.groupKey]: { ...d, paymentDate: e.target.value }
+                            }))
+                          }
+                          className="px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                        />
+                      </div>
+
+                      <div>
+                        <div className="flex items-center justify-between gap-2 mb-1">
+                          <label className="block text-[11px] font-semibold text-slate-700">
+                            Loan Deduction (Rs.)
+                          </label>
+                          {liveLoanBalance > 0 && maxDeductible > 0 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setGroupDrafts(prev => ({
+                                  ...prev,
+                                  [grp.groupKey]: {
+                                    ...d,
+                                    advanceDeduction: clampedAdvDed > 0 && clampedAdvDed === maxDeductible ? 0 : maxDeductible
+                                  }
+                                }))
+                              }
+                              className="text-[11px] font-semibold text-slatebrand-700 hover:underline"
+                            >
+                              {clampedAdvDed > 0 && clampedAdvDed === maxDeductible
+                                ? 'Clear'
+                                : `Deduct Max (${fmtCurr(maxDeductible)})`}
+                            </button>
+                          )}
+                        </div>
+                        <NumericInput
+                          min={0}
+                          max={maxDeductible}
+                          step="50"
+                          disabled={liveLoanBalance <= 0}
+                          value={d.advanceDeduction}
+                          onValueChange={v =>
+                            setGroupDrafts(prev => ({
+                              ...prev,
+                              [grp.groupKey]: { ...d, advanceDeduction: Math.min(Math.max(0, v), maxDeductible) }
+                            }))
+                          }
+                          placeholder={liveLoanBalance > 0 ? '0' : 'No Loan'}
+                          className="w-36 px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded-lg bg-white disabled:bg-slate-100 disabled:text-slate-400"
+                        />
+                        {liveLoanBalance > 0 && (
+                          <div className="text-[11px] text-slate-500 mt-1 tabular-nums">
+                            Remaining Loan: <strong className="font-mono text-slate-800">{fmtCurr(remainingLoanAfter)}</strong>
+                          </div>
+                        )}
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-700 mb-1">Pay From Account</label>
+                        <select
+                          value={d.accountId}
+                          onChange={e =>
+                            setGroupDrafts(prev => ({
+                              ...prev,
+                              [grp.groupKey]: { ...d, accountId: e.target.value }
+                            }))
+                          }
+                          className="px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                        >
+                          {state.accounts.map(a => (
+                            <option key={a.id} value={a.id}>
+                              {a.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
                     </div>
-                    <div>
-                      <label className="block text-[11px] font-semibold text-slate-600 mb-1">Operator</label>
-                      <select
-                        value={d.employeeId}
-                        onChange={e => {
-                          const emp = state.employees.find(em => em.id === e.target.value);
-                          const batchItem = p.itemCode ? state.items.find(it => it.code === p.itemCode) : undefined;
-                          const nextRate =
-                            emp?.wageType === 'Piece-Rate'
-                              ? Number(batchItem?.pieceRate) || d.rate || emp?.defaultRate || 0
-                              : emp?.defaultRate || Number(batchItem?.pieceRate) || d.rate || 0;
-                          setPendingDrafts(prev => ({
-                            ...prev,
-                            [p.id]: { ...d, employeeId: e.target.value, rate: nextRate }
-                          }));
-                        }}
-                        className="px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white"
+
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <div className="px-3 py-1.5 bg-white rounded-lg border border-slate-200 font-mono tabular-nums">
+                        <span className="text-slate-500 mr-1.5 font-sans">Collective Net:</span>
+                        <strong className="text-sm text-emerald-700">{fmtCurr(netPayablePreview)}</strong>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => handleApproveCollectiveGroup(grp)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg transition-colors whitespace-nowrap"
                       >
-                        <option value="">-- Select Operator --</option>
-                        {state.employees.map(emp => (
-                          <option key={emp.id} value={emp.id}>
-                            {emp.name} (Loan: {fmtCurr(emp.loanBalance)})
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    <div>
-                      <label className="block text-[11px] font-semibold text-slate-600 mb-1">Rate (Rs.)</label>
-                      <NumericInput
-                        min={0}
-                        step="0.1"
-                        value={d.rate}
-                        onValueChange={v =>
-                          setPendingDrafts(prev => ({ ...prev, [p.id]: { ...d, rate: v } }))
-                        }
-                        className="w-24 px-2.5 py-1.5 font-mono tabular-nums border border-slate-300 rounded-lg bg-white"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] font-semibold text-slate-600 mb-1">Adv. Deduct</label>
-                      <NumericInput
-                        min={0}
-                        step="50"
-                        value={d.advanceDeduction}
-                        onValueChange={v =>
-                          setPendingDrafts(prev => ({
-                            ...prev,
-                            [p.id]: { ...d, advanceDeduction: v }
-                          }))
-                        }
-                        className="w-24 px-2.5 py-1.5 font-mono tabular-nums border border-slate-300 rounded-lg bg-white"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] font-semibold text-slate-600 mb-1">Account</label>
-                      <select
-                        value={d.accountId}
-                        onChange={e =>
-                          setPendingDrafts(prev => ({ ...prev, [p.id]: { ...d, accountId: e.target.value } }))
-                        }
-                        className="px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white"
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        <span>
+                          {grp.items.length > 1
+                            ? `Post Collective Wages (${grp.items.length} Batches)`
+                            : 'Post Wages'}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleDismissPendingGroup(grp)}
+                        className="p-2 text-rose-600 hover:bg-rose-50 rounded-lg border border-rose-200 bg-white"
+                        title={`Dismiss ${grp.items.length} pending referral(s)`}
                       >
-                        {state.accounts.map(a => (
-                          <option key={a.id} value={a.id}>
-                            {a.name}
-                          </option>
-                        ))}
-                      </select>
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
                     </div>
-                    <div className="px-2.5 py-1.5 bg-slate-50 rounded-lg border border-slate-200 font-mono tabular-nums">
-                      Net: <strong className="text-emerald-700">{fmtCurr(previewNet)}</strong>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => handleApprovePending(p)}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg"
-                    >
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                      <span>Review &amp; Post</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleDismissPending(p.id)}
-                      className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg border border-rose-200"
-                      title="Dismiss pending referral"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
                   </div>
+
+                  {/* Expandable Batch Breakdown */}
+                  {isExpanded && (
+                    <div className="overflow-x-auto border border-slate-200 rounded-lg">
+                      <table className="w-full text-xs text-left">
+                        <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
+                          <tr>
+                            <th className="px-3 py-2 font-semibold">Batch Ref</th>
+                            <th className="px-3 py-2 font-semibold">Date</th>
+                            <th className="px-3 py-2 font-semibold">Item</th>
+                            <th className="px-3 py-2 font-semibold text-right">Qty / Days</th>
+                            <th className="px-3 py-2 font-semibold text-right">Rate (Rs.)</th>
+                            <th className="px-3 py-2 font-semibold text-right">Batch Gross</th>
+                            <th className="px-3 py-2 font-semibold text-right">Remove</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 bg-white">
+                          {grp.items.map(item => {
+                            const p = item.payroll;
+                            const lineRate =
+                              d.batchRates[p.id] !== undefined ? Number(d.batchRates[p.id]) || 0 : item.resolvedRate;
+                            const lineGross = Number(((Number(p.qtyOrDays) || 0) * lineRate).toFixed(2));
+                            return (
+                              <tr key={p.id} className="hover:bg-slate-50">
+                                <td className="px-3 py-2 font-mono font-bold text-slatebrand-700">
+                                  {p.batchRef || p.id}
+                                </td>
+                                <td className="px-3 py-2 font-mono tabular-nums text-slate-600">{p.date}</td>
+                                <td className="px-3 py-2 text-slate-800">{p.itemName || p.machine}</td>
+                                <td className="px-3 py-2 text-right font-mono tabular-nums">
+                                  {fmtNum(p.qtyOrDays)}
+                                </td>
+                                <td className="px-3 py-2 text-right">
+                                  <NumericInput
+                                    min={0}
+                                    step="any"
+                                    value={lineRate}
+                                    onValueChange={v =>
+                                      setGroupDrafts(prev => ({
+                                        ...prev,
+                                        [grp.groupKey]: {
+                                          ...d,
+                                          batchRates: { ...d.batchRates, [p.id]: v }
+                                        }
+                                      }))
+                                    }
+                                    className="w-24 px-2 py-1 text-right font-mono tabular-nums border border-slate-300 rounded-md bg-white"
+                                  />
+                                </td>
+                                <td className="px-3 py-2 text-right font-mono tabular-nums font-semibold text-slate-900">
+                                  {fmtCurr(lineGross)}
+                                </td>
+                                <td className="px-3 py-2 text-right">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDismissPendingLine(p.id)}
+                                    className="p-1 text-rose-600 hover:bg-rose-50 rounded"
+                                    title={`Remove batch ${p.batchRef || p.id} from pending queue`}
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -1217,7 +1443,7 @@ export const PayrollView: React.FC<{
                       .filter(i => i.category !== 'Trading Item')
                       .map(it => (
                         <option key={it.code} value={it.code}>
-                          {it.name} ({fmtCurr(it.pieceRate || 0)}/pc)
+                          {it.name} ({fmtRate(it.pieceRate || 0)}/pc)
                         </option>
                       ))}
                   </select>
@@ -1228,7 +1454,7 @@ export const PayrollView: React.FC<{
                 <label className="block text-xs font-semibold text-slate-700 mb-1">Rate (Rs.)</label>
                 <NumericInput
                   min={0}
-                  step="0.5"
+                  step="any"
                   value={rate}
                   onValueChange={v => setRate(v > 0 ? String(v) : '')}
                   placeholder="Enter rate"
@@ -1374,7 +1600,7 @@ export const PayrollView: React.FC<{
                     </td>
                     <td className="px-4 py-3 text-slate-600">{p.wageType}</td>
                     <td className="px-4 py-3 text-right font-mono tabular-nums">{fmtNum(p.qtyOrDays)}</td>
-                    <td className="px-4 py-3 text-right font-mono tabular-nums">{fmtCurr(p.rate)}</td>
+                    <td className="px-4 py-3 text-right font-mono tabular-nums">{fmtRate(p.rate)}</td>
                     <td className="px-4 py-3 text-right font-mono tabular-nums font-semibold">{fmtCurr(p.grossWages)}</td>
                     <td className="px-4 py-3 text-right font-mono tabular-nums text-amber-700">
                       {p.advanceDeduction > 0 ? `-${fmtCurr(p.advanceDeduction)}` : '—'}
@@ -1394,6 +1620,8 @@ export const PayrollView: React.FC<{
                               state.employees.find(em => em.name === p.employeeName)?.id ||
                               state.employees[0]?.id ||
                               '',
+                            employeeName: p.employeeName,
+                            isProductionDerived: Boolean(p.sourceModule === 'Production' || p.batchRef),
                             batchRef: p.batchRef || '',
                             qtyOrDays: Number(p.qtyOrDays) || 0,
                             rate: Number(p.rate) || 0,
@@ -1478,20 +1706,27 @@ export const PayrollView: React.FC<{
                   </div>
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 mb-1">Employee / Operator</label>
-                    <select
-                      value={d.employeeId}
-                      onChange={e =>
-                        setEditPayrollDraft(prev => (prev ? { ...prev, employeeId: e.target.value } : prev))
-                      }
-                      required
-                      className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
-                    >
-                      {state.employees.map(emp => (
-                        <option key={emp.id} value={emp.id}>
-                          {emp.name} ({emp.wageType})
-                        </option>
-                      ))}
-                    </select>
+                    {d.isProductionDerived && d.employeeId ? (
+                      <div className="px-3 py-2 text-xs font-semibold text-slate-800 bg-slate-100 border border-slate-200 rounded-lg flex items-center justify-between gap-2">
+                        <span>{editEmp?.name || d.employeeName}</span>
+                        <span className="text-[11px] font-normal text-slate-500">Recorded in Production</span>
+                      </div>
+                    ) : (
+                      <select
+                        value={d.employeeId}
+                        onChange={e =>
+                          setEditPayrollDraft(prev => (prev ? { ...prev, employeeId: e.target.value } : prev))
+                        }
+                        required
+                        className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
+                      >
+                        {state.employees.map(emp => (
+                          <option key={emp.id} value={emp.id}>
+                            {emp.name} ({emp.wageType})
+                          </option>
+                        ))}
+                      </select>
+                    )}
                   </div>
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 mb-1">
@@ -1514,7 +1749,7 @@ export const PayrollView: React.FC<{
                     <label className="block text-xs font-semibold text-slate-700 mb-1">Rate (Rs.)</label>
                     <NumericInput
                       min={0}
-                      step="0.5"
+                      step="any"
                       value={d.rate}
                       onValueChange={val => setEditPayrollDraft(prev => (prev ? { ...prev, rate: val } : prev))}
                       className="w-full px-3 py-2 text-xs font-mono tabular-nums border border-slate-300 rounded-lg bg-white"

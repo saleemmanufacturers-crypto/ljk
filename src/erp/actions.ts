@@ -1,16 +1,19 @@
 import {
-  computeStandardLinkedConsumables,
-  deriveLegacyMetricsFromConsumableUsage,
   getConsumableMetricForMaterial,
   getDefaultStandard,
   getStandardById,
   getStandardProcessLabels,
   isConsumableMaterial,
+  matchesBatchRef,
+  previewConsumableAllocation,
   resolveConsumableInventoryPool
 } from './engine';
 import type {
+  AdjustmentEntryKind,
+  AdjustmentRecord,
   AuditCase,
   AuditVarianceAllocation,
+  ConsumableAllocationBasis,
   ConsumptionFlag,
   ERPState,
   ItemMaster,
@@ -39,9 +42,9 @@ export interface PostProductionInput {
   operatorName: string;
   qtyProduced: number;
   rawUsedKg: number;
-  furnaceOilUsed: number;
-  lubeOilUsed: number;
-  crucibleUsedPcs: number;
+  furnaceOilUsed?: number;
+  lubeOilUsed?: number;
+  crucibleUsedPcs?: number;
   consumablesUsed?: ProductionConsumableUsage[];
   notes?: string;
 }
@@ -68,15 +71,9 @@ export function postProductionBatch(
   }
   const qtyProduced = Number(input.qtyProduced);
   const rawUsedKg = Number(input.rawUsedKg);
-  const furnaceOilUsedInput = Number(input.furnaceOilUsed) || 0;
-  const lubeOilUsedInput = Number(input.lubeOilUsed) || 0;
-  const crucibleUsedPcsInput = Number(input.crucibleUsedPcs) || 0;
 
   if (!Number.isFinite(qtyProduced) || qtyProduced <= 0 || !Number.isFinite(rawUsedKg) || rawUsedKg <= 0) {
     return { ok: false, error: 'Produced Qty and Raw Material Used must be greater than 0.' };
-  }
-  if (furnaceOilUsedInput < 0 || lubeOilUsedInput < 0 || crucibleUsedPcsInput < 0) {
-    return { ok: false, error: 'Consumable usage values cannot be negative.' };
   }
 
   const finishedWeightKg = Number((qtyProduced * Number(item.unitWeightKg)).toFixed(4));
@@ -91,112 +88,11 @@ export function postProductionBatch(
     };
   }
 
-  const hasExplicitConsumables = Array.isArray(input.consumablesUsed) && input.consumablesUsed.length > 0;
-  const hasStdLinked = Array.isArray(std.linkedConsumables) && std.linkedConsumables.length > 0;
-
-  const resolvedConsumableRows: ProductionConsumableUsage[] = hasExplicitConsumables
-    ? input.consumablesUsed!.map(row => {
-        const pool = resolveConsumableInventoryPool(state, {
-          consumableId: row.consumableId,
-          consumableName: row.consumableName,
-          poolId: row.poolId,
-          standardId: std.id
-        });
-        return {
-          consumableId: row.consumableId || '',
-          consumableName: row.consumableName,
-          poolId: pool?.id || row.poolId || '',
-          poolName: pool?.name || row.poolName || '',
-          unit: row.unit || pool?.unit || 'Ltr',
-          stdQty: Number(row.stdQty) || 0,
-          usedQty: Number(row.usedQty) || 0
-        };
-      })
-    : hasStdLinked
-      ? computeStandardLinkedConsumables(state, std, rawUsedKg).map(({ norm, stdQty, pool }) => ({
-          consumableId: norm.consumableId,
-          consumableName: norm.consumableName,
-          poolId: pool?.id || norm.poolId || '',
-          poolName: pool?.name || '',
-          unit: norm.unit || pool?.unit || 'Ltr',
-          stdQty,
-          usedQty: stdQty
-        }))
-      : [];
-
-  for (const row of resolvedConsumableRows) {
-    if (row.usedQty < 0) {
-      return { ok: false, error: `Consumable usage for "${row.consumableName}" cannot be negative.` };
-    }
-  }
-
-  // Aggregate total pool deductions across linked rows & validate stock before mutating
-  const poolDeductions = new Map<string, number>();
-  if (resolvedConsumableRows.length > 0) {
-    for (const row of resolvedConsumableRows) {
-      if (row.usedQty <= 0 || !row.poolId) continue;
-      poolDeductions.set(row.poolId, (poolDeductions.get(row.poolId) || 0) + row.usedQty);
-    }
-    for (const [poolId, totalNeed] of poolDeductions.entries()) {
-      const pool = state.rawMaterials.find(r => r.id === poolId);
-      if (pool && Number(pool.qty) < totalNeed) {
-        return {
-          ok: false,
-          error: `Insufficient ${pool.name} stock (Need: ${fmtNum(totalNeed, 2)} ${pool.unit}, Available: ${fmtNum(pool.qty, 2)} ${pool.unit}).`
-        };
-      }
-    }
-  } else {
-    const findConsumablePool = (list: RawMaterialPool[], predicate: (r: RawMaterialPool) => boolean) =>
-      list.find(r => r.standardId === std.id && predicate(r)) || list.find(r => predicate(r));
-
-    const isFurnace = (r: RawMaterialPool) => r.name.toLowerCase().includes('furnace oil');
-    const isLube = (r: RawMaterialPool) => {
-      const n = r.name.toLowerCase();
-      return n.includes('lubrication oil') || n.includes('lube oil') || n.includes('drawing oil');
-    };
-    const isCrucible = (r: RawMaterialPool) => r.name.toLowerCase().includes('crucible');
-
-    const furnaceOilStock = findConsumablePool(state.rawMaterials, isFurnace);
-    const lubeOilStock = findConsumablePool(state.rawMaterials, isLube);
-    const crucibleStock = findConsumablePool(state.rawMaterials, isCrucible);
-
-    if (furnaceOilUsedInput > 0 && furnaceOilStock && Number(furnaceOilStock.qty) < furnaceOilUsedInput) {
-      return {
-        ok: false,
-        error: `Insufficient ${furnaceOilStock.name} stock (Available: ${fmtNum(furnaceOilStock.qty, 1)} Ltr).`
-      };
-    }
-    if (lubeOilUsedInput > 0 && lubeOilStock && Number(lubeOilStock.qty) < lubeOilUsedInput) {
-      return {
-        ok: false,
-        error: `Insufficient ${lubeOilStock.name} stock (Available: ${fmtNum(lubeOilStock.qty, 2)} Ltr).`
-      };
-    }
-    if (crucibleUsedPcsInput > 0 && crucibleStock && Number(crucibleStock.qty) < crucibleUsedPcsInput) {
-      return {
-        ok: false,
-        error: `Insufficient ${crucibleStock.name} stock (Available: ${fmtNum(crucibleStock.qty, 2)} Pcs).`
-      };
-    }
-    if (furnaceOilUsedInput > 0 && furnaceOilStock) poolDeductions.set(furnaceOilStock.id, furnaceOilUsedInput);
-    if (lubeOilUsedInput > 0 && lubeOilStock) poolDeductions.set(lubeOilStock.id, lubeOilUsedInput);
-    if (crucibleUsedPcsInput > 0 && crucibleStock) poolDeductions.set(crucibleStock.id, crucibleUsedPcsInput);
-  }
-
   const next = structuredClone(state);
   const rmTarget = next.rawMaterials.find(r => r.id === input.rawId)!;
   rmTarget.qty = Number((Number(rmTarget.qty) - rawUsedKg).toFixed(3));
 
   const deductedConsumablesSummary: string[] = [];
-  for (const [poolId, totalDeduct] of poolDeductions.entries()) {
-    if (poolId === rmTarget.id) continue;
-    const targetPool = next.rawMaterials.find(r => r.id === poolId);
-    if (targetPool && totalDeduct > 0) {
-      targetPool.qty = Number((Number(targetPool.qty) - totalDeduct).toFixed(3));
-      deductedConsumablesSummary.push(`-${fmtNum(totalDeduct, 2)} ${targetPool.unit} ${targetPool.name}`);
-    }
-  }
 
   const partyName = rmTarget.ownershipType === 'Party Material' ? rmTarget.partyName : 'Internal';
   const fg = next.finishedGoods.find(
@@ -223,17 +119,10 @@ export function postProductionBatch(
   const calcWastagePct = rawUsedKg > 0 ? Number(((calcWastageKg / rawUsedKg) * 100).toFixed(4)) : 0;
   const highWastage = calcWastagePct > Number(std.wastagePct) + 0.05;
 
-  const derivedMetrics =
-    resolvedConsumableRows.length > 0
-      ? deriveLegacyMetricsFromConsumableUsage(resolvedConsumableRows)
-      : {
-          furnaceOilUsed: furnaceOilUsedInput,
-          stdFurnaceOil: Number(((rawUsedKg / basisKg) * Number(std.furnaceOilLtr || 0)).toFixed(2)),
-          lubeOilUsed: lubeOilUsedInput,
-          stdLubeOil: Number(((rawUsedKg / basisKg) * Number(std.lubeOilLtr || 0)).toFixed(2)),
-          crucibleUsedPcs: crucibleUsedPcsInput,
-          stdCruciblePcs: crucLife > 0 ? Number((rawUsedKg / crucLife).toFixed(3)) : 0
-        };
+  // Consumables are deducted later via Consumable Consumption & Weight Allocation entries
+  const stdFurnaceOil = Number(((rawUsedKg / basisKg) * Number(std.furnaceOilLtr || 0)).toFixed(2));
+  const stdLubeOil = Number(((rawUsedKg / basisKg) * Number(std.lubeOilLtr || 0)).toFixed(2));
+  const stdCruciblePcs = crucLife > 0 ? Number((rawUsedKg / crucLife).toFixed(3)) : 0;
 
   next.productions.unshift({
     id: batchId,
@@ -256,13 +145,13 @@ export function postProductionBatch(
     wastageKg: calcWastageKg,
     wastagePct: calcWastagePct,
     stdWastagePct: std.wastagePct,
-    furnaceOilUsed: derivedMetrics.furnaceOilUsed,
-    stdFurnaceOil: derivedMetrics.stdFurnaceOil,
-    lubeOilUsed: derivedMetrics.lubeOilUsed,
-    stdLubeOil: derivedMetrics.stdLubeOil,
-    crucibleUsedPcs: derivedMetrics.crucibleUsedPcs,
-    stdCruciblePcs: derivedMetrics.stdCruciblePcs,
-    linkedConsumablesUsed: resolvedConsumableRows.length > 0 ? resolvedConsumableRows : undefined,
+    furnaceOilUsed: 0,
+    stdFurnaceOil,
+    lubeOilUsed: 0,
+    stdLubeOil,
+    crucibleUsedPcs: 0,
+    stdCruciblePcs,
+    linkedConsumablesUsed: undefined,
     machine: item.assignedMachine || emp?.machine || 'Production Floor',
     operatorName: input.operatorName || 'Floor Operator',
     notes: (input.notes || '').trim()
@@ -1601,10 +1490,162 @@ export function approvePendingPayroll(
   };
 }
 
+export interface ApproveCollectivePendingPayrollInput {
+  payIds: string[];
+  paymentDate: string;
+  employeeId: string;
+  batchRates?: Record<string, number>;
+  advanceDeduction?: number;
+  accountId: string;
+}
+
+export function approveCollectivePendingPayroll(
+  state: ERPState,
+  input: ApproveCollectivePendingPayrollInput
+): ActionResult<{
+  payId: string;
+  employeeName: string;
+  batchCount: number;
+  grossWages: number;
+  netPayable: number;
+  advanceDeduction: number;
+}> {
+  const uniqueIds = Array.from(new Set((input.payIds || []).filter(Boolean)));
+  if (uniqueIds.length === 0) {
+    return { ok: false, error: 'No pending payroll entries selected for collective approval.' };
+  }
+  const rows = uniqueIds
+    .map(id => state.payrolls.find(p => p.id === id))
+    .filter((r): r is PayrollRecord => Boolean(r));
+
+  if (rows.length !== uniqueIds.length) {
+    return { ok: false, error: 'One or more selected pending wage entries could not be found.' };
+  }
+  if (rows.some(r => r.paymentStatus !== 'Pending Approval')) {
+    return { ok: false, error: 'One or more selected wage entries have already been approved.' };
+  }
+
+  const recordedEmpIds = Array.from(new Set(rows.map(r => r.employeeId).filter(Boolean)));
+  if (recordedEmpIds.length > 1) {
+    return { ok: false, error: 'Collective approval can only combine batches for a single operator.' };
+  }
+  if (recordedEmpIds.length === 1 && input.employeeId && input.employeeId !== recordedEmpIds[0]) {
+    return { ok: false, error: 'Operator was recorded in Production and cannot be changed in Payroll.' };
+  }
+
+  const resolvedEmpId = recordedEmpIds[0] || input.employeeId;
+  const emp = state.employees.find(e => e.id === resolvedEmpId);
+  if (!emp) {
+    return { ok: false, error: 'Please assign a valid operator/employee before posting.' };
+  }
+  if (!input.paymentDate) {
+    return { ok: false, error: 'Please choose a payment date.' };
+  }
+  if (!input.accountId) {
+    return { ok: false, error: 'Please select a payment account.' };
+  }
+
+  let totalQty = 0;
+  let totalGross = 0;
+  const batchRefs: string[] = [];
+  const itemCodes = new Set<string>();
+  const itemNames = new Set<string>();
+  const machines = new Set<string>();
+
+  const resolvedRates: number[] = [];
+
+  for (const r of rows) {
+    const qty = Number(r.qtyOrDays) || 0;
+    const rateOverride = input.batchRates && input.batchRates[r.id] !== undefined ? Number(input.batchRates[r.id]) : undefined;
+    const rate = rateOverride !== undefined && Number.isFinite(rateOverride) && rateOverride >= 0 ? rateOverride : Number(r.rate) || 0;
+    resolvedRates.push(rate);
+    const lineGross = Number((qty * rate).toFixed(2));
+    totalQty = Number((totalQty + qty).toFixed(2));
+    totalGross = Number((totalGross + lineGross).toFixed(2));
+    if (r.batchRef) batchRefs.push(r.batchRef);
+    if (r.itemCode) itemCodes.add(r.itemCode);
+    if (r.itemName) itemNames.add(r.itemName);
+    if (r.machine) machines.add(r.machine);
+  }
+
+  const advInput = Math.max(0, Number(input.advanceDeduction) || 0);
+  const currentLoan = Number(emp.loanBalance) || 0;
+  if (advInput > currentLoan + 0.001) {
+    return { ok: false, error: `Loan deduction cannot exceed ${emp.name}'s loan balance (${fmtCurr(currentLoan)}).` };
+  }
+  if (advInput > totalGross + 0.001) {
+    return { ok: false, error: `Loan deduction cannot exceed total gross payable (${fmtCurr(totalGross)}).` };
+  }
+
+  const advDed = Number(Math.min(advInput, currentLoan, totalGross).toFixed(2));
+  const net = Number(Math.max(0, totalGross - advDed).toFixed(2));
+  const uniqueRates = Array.from(new Set(resolvedRates));
+  const blendedRate =
+    uniqueRates.length === 1
+      ? uniqueRates[0]
+      : totalQty > 0
+        ? Number((totalGross / totalQty).toFixed(6))
+        : 0;
+
+  const sortedById = [...rows].sort((a, b) => a.id.localeCompare(b.id));
+  const primaryRow = sortedById[0];
+  const dropSet = new Set(uniqueIds.filter(id => id !== primaryRow.id));
+
+  const consolidatedRecord: PayrollRecord = {
+    id: primaryRow.id,
+    date: input.paymentDate,
+    employeeId: emp.id,
+    employeeName: emp.name,
+    machine: Array.from(machines).join(', ') || emp.machine || primaryRow.machine || 'Production Floor',
+    wageType: emp.wageType,
+    sourceModule: 'Production',
+    batchRef: batchRefs.join(', '),
+    itemCode: itemCodes.size === 1 ? Array.from(itemCodes)[0] : '',
+    itemName:
+      itemNames.size === 1
+        ? Array.from(itemNames)[0]
+        : `${Array.from(itemNames).slice(0, 2).join(', ')}${itemNames.size > 2 ? ` +${itemNames.size - 2}` : ''} (${rows.length} batches)`,
+    qtyOrDays: totalQty,
+    rate: blendedRate,
+    grossWages: totalGross,
+    advanceDeduction: advDed,
+    netPayable: net,
+    paymentStatus: 'Paid',
+    accountId: input.accountId
+  };
+
+  return {
+    ok: true,
+    state: {
+      ...state,
+      employees: state.employees.map(e =>
+        e.id === emp.id ? { ...e, loanBalance: Number(Math.max(0, currentLoan - advDed).toFixed(2)) } : e
+      ),
+      payrolls: state.payrolls
+        .filter(r => !dropSet.has(r.id))
+        .map(r => (r.id === primaryRow.id ? consolidatedRecord : r))
+    },
+    payId: primaryRow.id,
+    employeeName: emp.name,
+    batchCount: rows.length,
+    grossWages: totalGross,
+    netPayable: net,
+    advanceDeduction: advDed
+  };
+}
+
 export function dismissPendingPayroll(state: ERPState, payId: string): ERPState {
   return {
     ...state,
     payrolls: state.payrolls.filter(p => p.id !== payId)
+  };
+}
+
+export function dismissCollectivePendingPayroll(state: ERPState, payIds: string[]): ERPState {
+  const drop = new Set(payIds);
+  return {
+    ...state,
+    payrolls: state.payrolls.filter(p => !drop.has(p.id))
   };
 }
 
@@ -1709,7 +1750,6 @@ export function updateProductionEntry(
   }
 
   const next = structuredClone(state);
-  const oldStd = getStandardById(next, oldProd.standardId);
 
   // 1. Reverse old raw material deduction
   const oldRm =
@@ -1719,36 +1759,7 @@ export function updateProductionEntry(
     oldRm.qty = Number((Number(oldRm.qty) + (Number(oldProd.rawUsedKg) || 0)).toFixed(3));
   }
 
-  // 2. Reverse old consumable deductions
-  if (Array.isArray(oldProd.linkedConsumablesUsed) && oldProd.linkedConsumablesUsed.length > 0) {
-    for (const row of oldProd.linkedConsumablesUsed) {
-      if (!row.poolId || !row.usedQty) continue;
-      const pool = next.rawMaterials.find(r => r.id === row.poolId);
-      if (pool && pool.id !== oldRm?.id) {
-        pool.qty = Number((Number(pool.qty) + (Number(row.usedQty) || 0)).toFixed(3));
-      }
-    }
-  } else {
-    const findConsumablePool = (list: RawMaterialPool[], predicate: (r: RawMaterialPool) => boolean) =>
-      list.find(r => r.standardId === oldStd.id && predicate(r)) || list.find(r => predicate(r));
-    const furnacePool = findConsumablePool(next.rawMaterials, r => r.name.toLowerCase().includes('furnace oil'));
-    const lubePool = findConsumablePool(next.rawMaterials, r => {
-      const n = r.name.toLowerCase();
-      return n.includes('lubrication oil') || n.includes('lube oil') || n.includes('drawing oil');
-    });
-    const cruciblePool = findConsumablePool(next.rawMaterials, r => r.name.toLowerCase().includes('crucible'));
-    if (furnacePool && Number(oldProd.furnaceOilUsed) > 0) {
-      furnacePool.qty = Number((Number(furnacePool.qty) + Number(oldProd.furnaceOilUsed)).toFixed(3));
-    }
-    if (lubePool && Number(oldProd.lubeOilUsed) > 0) {
-      lubePool.qty = Number((Number(lubePool.qty) + Number(oldProd.lubeOilUsed)).toFixed(3));
-    }
-    if (cruciblePool && Number(oldProd.crucibleUsedPcs) > 0) {
-      cruciblePool.qty = Number((Number(cruciblePool.qty) + Number(oldProd.crucibleUsedPcs)).toFixed(3));
-    }
-  }
-
-  // 3. Reverse old finished goods credit
+  // 2. Reverse old finished goods credit
   const oldFg = next.finishedGoods.find(
     f => f.itemCode === oldProd.itemCode && f.ownershipType === oldProd.ownershipType && f.partyName === oldProd.partyName
   );
@@ -1756,7 +1767,7 @@ export function updateProductionEntry(
     oldFg.qty = Number((Number(oldFg.qty) - (Number(oldProd.qtyProduced) || 0)).toFixed(2));
   }
 
-  // 4. Validate and apply updated batch values
+  // 3. Validate and apply updated batch values (consumables remain managed via Consumable Allocations)
   const rawMat = next.rawMaterials.find(r => r.id === input.rawId);
   const item = next.items.find(i => i.code === input.itemCode);
   const std = getStandardById(next, input.stdId);
@@ -1767,15 +1778,9 @@ export function updateProductionEntry(
   }
   const qtyProduced = Number(input.qtyProduced);
   const rawUsedKg = Number(input.rawUsedKg);
-  const furnaceOilUsedInput = Number(input.furnaceOilUsed) || 0;
-  const lubeOilUsedInput = Number(input.lubeOilUsed) || 0;
-  const crucibleUsedPcsInput = Number(input.crucibleUsedPcs) || 0;
 
   if (!Number.isFinite(qtyProduced) || qtyProduced <= 0 || !Number.isFinite(rawUsedKg) || rawUsedKg <= 0) {
     return { ok: false, error: 'Produced Qty and Raw Material Used must be greater than 0.' };
-  }
-  if (furnaceOilUsedInput < 0 || lubeOilUsedInput < 0 || crucibleUsedPcsInput < 0) {
-    return { ok: false, error: 'Consumable usage values cannot be negative.' };
   }
 
   const finishedWeightKg = Number((qtyProduced * Number(item.unitWeightKg)).toFixed(4));
@@ -1790,100 +1795,7 @@ export function updateProductionEntry(
     };
   }
 
-  const hasExplicitConsumables = Array.isArray(input.consumablesUsed) && input.consumablesUsed.length > 0;
-  const hasStdLinked = Array.isArray(std.linkedConsumables) && std.linkedConsumables.length > 0;
-  const resolvedConsumableRows: ProductionConsumableUsage[] = hasExplicitConsumables
-    ? input.consumablesUsed!.map(row => {
-        const pool = resolveConsumableInventoryPool(next, {
-          consumableId: row.consumableId,
-          consumableName: row.consumableName,
-          poolId: row.poolId,
-          standardId: std.id
-        });
-        return {
-          consumableId: row.consumableId || '',
-          consumableName: row.consumableName,
-          poolId: pool?.id || row.poolId || '',
-          poolName: pool?.name || row.poolName || '',
-          unit: row.unit || pool?.unit || 'Ltr',
-          stdQty: Number(row.stdQty) || 0,
-          usedQty: Number(row.usedQty) || 0
-        };
-      })
-    : hasStdLinked
-      ? computeStandardLinkedConsumables(next, std, rawUsedKg).map(({ norm, stdQty, pool }) => ({
-          consumableId: norm.consumableId,
-          consumableName: norm.consumableName,
-          poolId: pool?.id || norm.poolId || '',
-          poolName: pool?.name || '',
-          unit: norm.unit || pool?.unit || 'Ltr',
-          stdQty,
-          usedQty: stdQty
-        }))
-      : [];
-
-  for (const row of resolvedConsumableRows) {
-    if (row.usedQty < 0) {
-      return { ok: false, error: `Consumable usage for "${row.consumableName}" cannot be negative.` };
-    }
-  }
-
-  const poolDeductions = new Map<string, number>();
-  if (resolvedConsumableRows.length > 0) {
-    for (const row of resolvedConsumableRows) {
-      if (row.usedQty <= 0 || !row.poolId) continue;
-      poolDeductions.set(row.poolId, (poolDeductions.get(row.poolId) || 0) + row.usedQty);
-    }
-    for (const [poolId, totalNeed] of poolDeductions.entries()) {
-      const pool = next.rawMaterials.find(r => r.id === poolId);
-      if (pool && Number(pool.qty) < totalNeed) {
-        return {
-          ok: false,
-          error: `Insufficient ${pool.name} stock (Need: ${fmtNum(totalNeed, 2)} ${pool.unit}, Available: ${fmtNum(pool.qty, 2)} ${pool.unit}).`
-        };
-      }
-    }
-  } else {
-    const findConsumablePool = (list: RawMaterialPool[], predicate: (r: RawMaterialPool) => boolean) =>
-      list.find(r => r.standardId === std.id && predicate(r)) || list.find(r => predicate(r));
-    const furnacePool = findConsumablePool(next.rawMaterials, r => r.name.toLowerCase().includes('furnace oil'));
-    const lubePool = findConsumablePool(next.rawMaterials, r => {
-      const n = r.name.toLowerCase();
-      return n.includes('lubrication oil') || n.includes('lube oil') || n.includes('drawing oil');
-    });
-    const cruciblePool = findConsumablePool(next.rawMaterials, r => r.name.toLowerCase().includes('crucible'));
-
-    if (furnaceOilUsedInput > 0 && furnacePool && Number(furnacePool.qty) < furnaceOilUsedInput) {
-      return {
-        ok: false,
-        error: `Insufficient ${furnacePool.name} stock (Available: ${fmtNum(furnacePool.qty, 1)} Ltr).`
-      };
-    }
-    if (lubeOilUsedInput > 0 && lubePool && Number(lubePool.qty) < lubeOilUsedInput) {
-      return {
-        ok: false,
-        error: `Insufficient ${lubePool.name} stock (Available: ${fmtNum(lubePool.qty, 2)} Ltr).`
-      };
-    }
-    if (crucibleUsedPcsInput > 0 && cruciblePool && Number(cruciblePool.qty) < crucibleUsedPcsInput) {
-      return {
-        ok: false,
-        error: `Insufficient ${cruciblePool.name} stock (Available: ${fmtNum(cruciblePool.qty, 2)} Pcs).`
-      };
-    }
-    if (furnaceOilUsedInput > 0 && furnacePool) poolDeductions.set(furnacePool.id, furnaceOilUsedInput);
-    if (lubeOilUsedInput > 0 && lubePool) poolDeductions.set(lubePool.id, lubeOilUsedInput);
-    if (crucibleUsedPcsInput > 0 && cruciblePool) poolDeductions.set(cruciblePool.id, crucibleUsedPcsInput);
-  }
-
   rawMat.qty = Number((Number(rawMat.qty) - rawUsedKg).toFixed(3));
-  for (const [poolId, totalDeduct] of poolDeductions.entries()) {
-    if (poolId === rawMat.id) continue;
-    const targetPool = next.rawMaterials.find(r => r.id === poolId);
-    if (targetPool && totalDeduct > 0) {
-      targetPool.qty = Number((Number(targetPool.qty) - totalDeduct).toFixed(3));
-    }
-  }
 
   const partyName = rawMat.ownershipType === 'Party Material' ? rawMat.partyName : 'Internal';
   const targetFg = next.finishedGoods.find(
@@ -1909,18 +1821,6 @@ export function updateProductionEntry(
   const calcWastagePct = rawUsedKg > 0 ? Number(((calcWastageKg / rawUsedKg) * 100).toFixed(4)) : 0;
   const highWastage = calcWastagePct > Number(std.wastagePct) + 0.05;
 
-  const derivedMetrics =
-    resolvedConsumableRows.length > 0
-      ? deriveLegacyMetricsFromConsumableUsage(resolvedConsumableRows)
-      : {
-          furnaceOilUsed: furnaceOilUsedInput,
-          stdFurnaceOil: Number(((rawUsedKg / basisKg) * Number(std.furnaceOilLtr || 0)).toFixed(2)),
-          lubeOilUsed: lubeOilUsedInput,
-          stdLubeOil: Number(((rawUsedKg / basisKg) * Number(std.lubeOilLtr || 0)).toFixed(2)),
-          crucibleUsedPcs: crucibleUsedPcsInput,
-          stdCruciblePcs: crucLife > 0 ? Number((rawUsedKg / crucLife).toFixed(3)) : 0
-        };
-
   const prodIdx = next.productions.findIndex(p => p.id === input.id);
   next.productions[prodIdx] = {
     id: oldProd.id,
@@ -1943,13 +1843,13 @@ export function updateProductionEntry(
     wastageKg: calcWastageKg,
     wastagePct: calcWastagePct,
     stdWastagePct: std.wastagePct,
-    furnaceOilUsed: derivedMetrics.furnaceOilUsed,
-    stdFurnaceOil: derivedMetrics.stdFurnaceOil,
-    lubeOilUsed: derivedMetrics.lubeOilUsed,
-    stdLubeOil: derivedMetrics.stdLubeOil,
-    crucibleUsedPcs: derivedMetrics.crucibleUsedPcs,
-    stdCruciblePcs: derivedMetrics.stdCruciblePcs,
-    linkedConsumablesUsed: resolvedConsumableRows.length > 0 ? resolvedConsumableRows : undefined,
+    furnaceOilUsed: Number(oldProd.furnaceOilUsed) || 0,
+    stdFurnaceOil: Number(((rawUsedKg / basisKg) * Number(std.furnaceOilLtr || 0)).toFixed(2)),
+    lubeOilUsed: Number(oldProd.lubeOilUsed) || 0,
+    stdLubeOil: Number(((rawUsedKg / basisKg) * Number(std.lubeOilLtr || 0)).toFixed(2)),
+    crucibleUsedPcs: Number(oldProd.crucibleUsedPcs) || 0,
+    stdCruciblePcs: crucLife > 0 ? Number((rawUsedKg / crucLife).toFixed(3)) : 0,
+    linkedConsumablesUsed: oldProd.linkedConsumablesUsed,
     machine: item.assignedMachine || emp?.machine || 'Production Floor',
     operatorName: input.operatorName || 'Floor Operator',
     notes: (input.notes || '').trim()
@@ -1958,9 +1858,12 @@ export function updateProductionEntry(
   // Sync linked payroll referral date & pending wage details
   const itemPieceRate = Number(item.pieceRate) || 0;
   next.payrolls = next.payrolls.map(pay => {
-    if (pay.batchRef !== oldProd.id) return pay;
+    if (!matchesBatchRef(pay.batchRef, oldProd.id)) return pay;
     if (pay.paymentStatus !== 'Pending Approval') {
-      return { ...pay, date: input.date, itemCode: item.code, itemName: item.name };
+      if (pay.batchRef.trim() === oldProd.id) {
+        return { ...pay, date: input.date, itemCode: item.code, itemName: item.name };
+      }
+      return pay;
     }
     if (emp) {
       const isPieceRate = emp.wageType === 'Piece-Rate';
@@ -2944,6 +2847,201 @@ export function updateReconciliationEntry(
 }
 
 // ---------------------------------------------------------------------------
+// 6b. Physical Consumable Consumption & Weight-Based Period Allocation
+// ---------------------------------------------------------------------------
+export interface PostConsumableAllocationInput {
+  entryDate: string;
+  periodFrom: string;
+  periodTo: string;
+  poolId: string;
+  qtyConsumed: number;
+  standardIdFilter?: string;
+  allocationBasis?: ConsumableAllocationBasis;
+  notes?: string;
+}
+
+export function postConsumableAllocation(
+  state: ERPState,
+  input: PostConsumableAllocationInput
+): ActionResult<{
+  allocId: string;
+  batchCount: number;
+  totalCost: number;
+  efficiencyVariancePct: number;
+}> {
+  if (!input.entryDate) {
+    return { ok: false, error: 'Please select an Entry Date.' };
+  }
+  const preview = previewConsumableAllocation(state, {
+    poolId: input.poolId,
+    qtyConsumed: input.qtyConsumed,
+    periodFrom: input.periodFrom,
+    periodTo: input.periodTo,
+    standardIdFilter: input.standardIdFilter || 'All',
+    allocationBasis: input.allocationBasis || 'Finished Weight (kg)'
+  });
+
+  if (!preview.ok || !preview.pool) {
+    return { ok: false, error: preview.error || 'Could not compute consumable allocation.' };
+  }
+
+  const next = structuredClone(state);
+  if (!Array.isArray(next.consumableAllocations)) {
+    next.consumableAllocations = [];
+  }
+  const targetPool = next.rawMaterials.find(r => r.id === input.poolId);
+  if (!targetPool) {
+    return { ok: false, error: 'Consumable inventory pool not found.' };
+  }
+
+  const qtyConsumed = Number(input.qtyConsumed);
+  targetPool.qty = Number(Math.max(0, Number(targetPool.qty) - qtyConsumed).toFixed(3));
+
+  const allocId = nextId('CON', next.consumableAllocations);
+  next.consumableAllocations.unshift({
+    id: allocId,
+    entryDate: input.entryDate,
+    periodFrom: input.periodFrom,
+    periodTo: input.periodTo,
+    poolId: targetPool.id,
+    poolName: targetPool.name,
+    materialId: targetPool.materialId || '',
+    unit: targetPool.unit || 'Ltr',
+    qtyConsumed: Number(qtyConsumed.toFixed(3)),
+    unitRate: preview.unitRate,
+    totalCost: preview.totalCost,
+    standardIdFilter: input.standardIdFilter || 'All',
+    allocationBasis: input.allocationBasis || 'Finished Weight (kg)',
+    totalBasisWeightKg: preview.totalBasisWeightKg,
+    actualRatePerKg: preview.actualRatePerKg,
+    stdTargetPerKg: preview.stdTargetPerKg,
+    efficiencyVariancePct: preview.efficiencyVariancePct,
+    batchAllocations: preview.batchAllocations,
+    notes: (input.notes || '').trim()
+  });
+
+  return {
+    ok: true,
+    state: next,
+    allocId,
+    batchCount: preview.batchAllocations.length,
+    totalCost: preview.totalCost,
+    efficiencyVariancePct: preview.efficiencyVariancePct
+  };
+}
+
+export interface UpdateConsumableAllocationInput extends PostConsumableAllocationInput {
+  id: string;
+}
+
+export function updateConsumableAllocation(
+  state: ERPState,
+  input: UpdateConsumableAllocationInput
+): ActionResult<{
+  allocId: string;
+  batchCount: number;
+  totalCost: number;
+}> {
+  const existing = (state.consumableAllocations || []).find(a => a.id === input.id);
+  if (!existing) {
+    return { ok: false, error: `Consumable allocation ${input.id} not found.` };
+  }
+  if (!input.entryDate) {
+    return { ok: false, error: 'Please select an Entry Date.' };
+  }
+
+  const next = structuredClone(state);
+  const oldPool = next.rawMaterials.find(r => r.id === existing.poolId);
+  if (oldPool) {
+    oldPool.qty = Number((Number(oldPool.qty) + (Number(existing.qtyConsumed) || 0)).toFixed(3));
+  }
+
+  const preview = previewConsumableAllocation(next, {
+    poolId: input.poolId,
+    qtyConsumed: input.qtyConsumed,
+    periodFrom: input.periodFrom,
+    periodTo: input.periodTo,
+    standardIdFilter: input.standardIdFilter || 'All',
+    allocationBasis: input.allocationBasis || 'Finished Weight (kg)'
+  });
+
+  if (!preview.ok || !preview.pool) {
+    return { ok: false, error: preview.error || 'Could not compute updated consumable allocation.' };
+  }
+
+  const targetPool = next.rawMaterials.find(r => r.id === input.poolId);
+  if (!targetPool) {
+    return { ok: false, error: 'Selected consumable pool not found.' };
+  }
+
+  const qtyConsumed = Number(input.qtyConsumed);
+  targetPool.qty = Number(Math.max(0, Number(targetPool.qty) - qtyConsumed).toFixed(3));
+
+  const idx = next.consumableAllocations.findIndex(a => a.id === input.id);
+  next.consumableAllocations[idx] = {
+    id: existing.id,
+    entryDate: input.entryDate,
+    periodFrom: input.periodFrom,
+    periodTo: input.periodTo,
+    poolId: targetPool.id,
+    poolName: targetPool.name,
+    materialId: targetPool.materialId || '',
+    unit: targetPool.unit || 'Ltr',
+    qtyConsumed: Number(qtyConsumed.toFixed(3)),
+    unitRate: preview.unitRate,
+    totalCost: preview.totalCost,
+    standardIdFilter: input.standardIdFilter || 'All',
+    allocationBasis: input.allocationBasis || 'Finished Weight (kg)',
+    totalBasisWeightKg: preview.totalBasisWeightKg,
+    actualRatePerKg: preview.actualRatePerKg,
+    stdTargetPerKg: preview.stdTargetPerKg,
+    efficiencyVariancePct: preview.efficiencyVariancePct,
+    batchAllocations: preview.batchAllocations,
+    notes: (input.notes || '').trim()
+  };
+
+  return {
+    ok: true,
+    state: next,
+    allocId: existing.id,
+    batchCount: preview.batchAllocations.length,
+    totalCost: preview.totalCost
+  };
+}
+
+export function deleteConsumableAllocation(
+  state: ERPState,
+  allocId: string
+): ActionResult<{
+  allocId: string;
+  restoredQty: number;
+  poolName: string;
+  unit: string;
+}> {
+  const existing = (state.consumableAllocations || []).find(a => a.id === allocId);
+  if (!existing) {
+    return { ok: false, error: `Consumable allocation ${allocId} not found.` };
+  }
+
+  const next = structuredClone(state);
+  const pool = next.rawMaterials.find(r => r.id === existing.poolId);
+  const restoredQty = Number(existing.qtyConsumed) || 0;
+  if (pool) {
+    pool.qty = Number((Number(pool.qty) + restoredQty).toFixed(3));
+  }
+  next.consumableAllocations = (next.consumableAllocations || []).filter(a => a.id !== allocId);
+
+  return {
+    ok: true,
+    state: next,
+    allocId: existing.id,
+    restoredQty,
+    poolName: existing.poolName,
+    unit: existing.unit
+  };
+}
+
+// ---------------------------------------------------------------------------
 // 7. Shared Accounting & Party Metal Conservation Helpers (RPT-02 & RPT-03)
 // ---------------------------------------------------------------------------
 export function computePartyAccountability(state: ERPState) {
@@ -3011,3 +3109,647 @@ export function computeOwnInventoryValuation(state: ERPState) {
   const loanRec = state.employees.reduce((s, e) => s + (Number(e.loanBalance) || 0), 0);
   return { ownRawVal, ownFgVal, loanRec };
 }
+
+// ---------------------------------------------------------------------------
+// 8. Adjustments & Entry Deletions (Manual Adjustments + Reversals)
+// ---------------------------------------------------------------------------
+function prependAdjustmentRecord(
+  next: ERPState,
+  fields: Omit<AdjustmentRecord, 'id' | 'timestamp'>
+): AdjustmentRecord {
+  const id = nextId('ADJ', next.adjustments || []);
+  const rec: AdjustmentRecord = {
+    id,
+    timestamp: new Date().toISOString().slice(0, 16).replace('T', ' '),
+    ...fields
+  };
+  next.adjustments = [rec, ...(next.adjustments || [])];
+  return rec;
+}
+
+export interface PostManualAdjustmentInput {
+  date: string;
+  entryKind: Exclude<AdjustmentEntryKind, 'Entry Deletion'>;
+  direction: 'Increase (+)' | 'Decrease (-)';
+  targetId: string;
+  ownershipType?: OwnershipType;
+  partyName?: string;
+  qtyOrAmount: number;
+  reason: string;
+  postedBy?: string;
+}
+
+export function postManualAdjustment(
+  state: ERPState,
+  input: PostManualAdjustmentInput
+): ActionResult<{ adjId: string }> {
+  const date = String(input.date || '').trim() || new Date().toISOString().slice(0, 10);
+  const val = Number(input.qtyOrAmount) || 0;
+  const reason = String(input.reason || '').trim();
+  const sign = input.direction === 'Decrease (-)' ? -1 : 1;
+  const postedBy = String(input.postedBy || 'Operator').trim() || 'Operator';
+
+  if (val <= 0) {
+    return { ok: false, error: 'Adjustment quantity or amount must be greater than 0.' };
+  }
+  if (!reason) {
+    return { ok: false, error: 'Please enter a brief reason for this adjustment entry.' };
+  }
+
+  const next = structuredClone(state);
+
+  if (input.entryKind === 'Raw Material Adjustment') {
+    const rm = next.rawMaterials.find(r => r.id === input.targetId);
+    if (!rm) return { ok: false, error: 'Please select a valid Raw Material or Consumable pool.' };
+    if (sign < 0 && Number(rm.qty) < val) {
+      return {
+        ok: false,
+        error: `Cannot deduct ${fmtNum(val, 3)} ${rm.unit} from ${rm.name} (Available: ${fmtNum(rm.qty, 3)} ${rm.unit}).`
+      };
+    }
+    const prevQty = Number(rm.qty) || 0;
+    rm.qty = Number((prevQty + sign * val).toFixed(3));
+    const unitRate = rm.ownershipType === 'Own Material' ? Number(rm.avgRate) || 0 : 0;
+    const rec = prependAdjustmentRecord(next, {
+      date,
+      entryKind: input.entryKind,
+      targetModule: 'Raw Materials',
+      targetRef: rm.id,
+      targetLabel: rm.name,
+      direction: input.direction,
+      qtyDelta: Number((sign * val).toFixed(3)),
+      unit: rm.unit,
+      amountDelta: Number((sign * val * unitRate).toFixed(2)),
+      reason,
+      snapshotSummary: `Pool ${rm.id}: ${fmtNum(prevQty, 2)} → ${fmtNum(rm.qty, 2)} ${rm.unit}`,
+      postedBy
+    });
+    return { ok: true, state: next, adjId: rec.id };
+  }
+
+  if (input.entryKind === 'Finished Goods Adjustment') {
+    let fg = next.finishedGoods.find(f => f.id === input.targetId);
+    const item = fg
+      ? next.items.find(i => i.code === fg!.itemCode)
+      : next.items.find(i => i.code === input.targetId);
+    if (!fg && !item) {
+      return { ok: false, error: 'Please select a valid Finished Goods pool or Item.' };
+    }
+    const ownType: OwnershipType = fg?.ownershipType || input.ownershipType || 'Own Material';
+    const party = fg?.partyName || (ownType === 'Party Material' ? input.partyName || '' : 'Internal');
+    if (!fg && ownType === 'Party Material' && !party) {
+      return { ok: false, error: 'Please select a Customer / Party for Party Material stock.' };
+    }
+    if (!fg && item) {
+      fg = next.finishedGoods.find(
+        f => f.itemCode === item.code && f.ownershipType === ownType && f.partyName === party
+      );
+    }
+    const prevQty = fg ? Number(fg.qty) || 0 : 0;
+    if (sign < 0 && prevQty < val) {
+      return {
+        ok: false,
+        error: `Cannot deduct ${fmtNum(val)} pcs from ${fg?.itemName || item?.name} (Available: ${fmtNum(prevQty)} pcs).`
+      };
+    }
+    if (fg) {
+      fg.qty = Number((prevQty + sign * val).toFixed(2));
+    } else if (item) {
+      const newFgId = nextId('FG', next.finishedGoods);
+      fg = {
+        id: newFgId,
+        itemCode: item.code,
+        itemName: item.name,
+        ownershipType: ownType,
+        partyName: party,
+        qty: Number(val.toFixed(2)),
+        unitWeightKg: Number(item.unitWeightKg) || 0
+      };
+      next.finishedGoods.unshift(fg);
+    }
+    const rec = prependAdjustmentRecord(next, {
+      date,
+      entryKind: input.entryKind,
+      targetModule: 'Finished Goods',
+      targetRef: fg!.id,
+      targetLabel: `${fg!.itemName} (${fg!.ownershipType === 'Party Material' ? fg!.partyName : 'Own'})`,
+      direction: input.direction,
+      qtyDelta: Number((sign * val).toFixed(2)),
+      unit: 'Pcs',
+      amountDelta: 0,
+      reason,
+      snapshotSummary: `${fg!.id}: ${fmtNum(prevQty)} → ${fmtNum(fg!.qty)} pcs`,
+      postedBy
+    });
+    return { ok: true, state: next, adjId: rec.id };
+  }
+
+  if (input.entryKind === 'Customer Balance Adjustment') {
+    const cust = next.customers.find(c => c.id === input.targetId || c.name === input.targetId);
+    if (!cust) return { ok: false, error: 'Please select a valid Customer.' };
+    const rec = prependAdjustmentRecord(next, {
+      date,
+      entryKind: input.entryKind,
+      targetModule: 'Customers',
+      targetRef: cust.name,
+      targetLabel: cust.name,
+      direction: input.direction,
+      qtyDelta: 0,
+      unit: 'Rs.',
+      amountDelta: Number((sign * val).toFixed(2)),
+      reason,
+      snapshotSummary: `${sign > 0 ? 'Debit adjustment (+Receivable)' : 'Credit adjustment (-Receivable)'}: ${fmtCurr(val)}`,
+      postedBy
+    });
+    return { ok: true, state: next, adjId: rec.id };
+  }
+
+  if (input.entryKind === 'Vendor Balance Adjustment') {
+    const vend = next.vendors.find(v => v.id === input.targetId || v.name === input.targetId);
+    if (!vend) return { ok: false, error: 'Please select a valid Vendor.' };
+    const rec = prependAdjustmentRecord(next, {
+      date,
+      entryKind: input.entryKind,
+      targetModule: 'Vendors',
+      targetRef: vend.name,
+      targetLabel: vend.name,
+      direction: input.direction,
+      qtyDelta: 0,
+      unit: 'Rs.',
+      amountDelta: Number((sign * val).toFixed(2)),
+      reason,
+      snapshotSummary: `${sign > 0 ? 'Credit adjustment (+Payable)' : 'Debit adjustment (-Payable)'}: ${fmtCurr(val)}`,
+      postedBy
+    });
+    return { ok: true, state: next, adjId: rec.id };
+  }
+
+  if (input.entryKind === 'Employee Loan Adjustment') {
+    const emp = next.employees.find(e => e.id === input.targetId);
+    if (!emp) return { ok: false, error: 'Please select a valid Employee / Operator.' };
+    const prevLoan = Number(emp.loanBalance) || 0;
+    if (sign < 0 && prevLoan < val) {
+      return {
+        ok: false,
+        error: `Cannot reduce loan by ${fmtCurr(val)} (Current loan balance: ${fmtCurr(prevLoan)}).`
+      };
+    }
+    emp.loanBalance = Number((prevLoan + sign * val).toFixed(2));
+    const rec = prependAdjustmentRecord(next, {
+      date,
+      entryKind: input.entryKind,
+      targetModule: 'Employees',
+      targetRef: emp.id,
+      targetLabel: emp.name,
+      direction: input.direction,
+      qtyDelta: 0,
+      unit: 'Rs.',
+      amountDelta: Number((sign * val).toFixed(2)),
+      reason,
+      snapshotSummary: `Loan balance: ${fmtCurr(prevLoan)} → ${fmtCurr(emp.loanBalance)}`,
+      postedBy
+    });
+    return { ok: true, state: next, adjId: rec.id };
+  }
+
+  if (input.entryKind === 'Cash / Bank Adjustment') {
+    const acc = next.accounts.find(a => a.id === input.targetId);
+    if (!acc) return { ok: false, error: 'Please select a valid Cash or Bank account.' };
+    const rec = prependAdjustmentRecord(next, {
+      date,
+      entryKind: input.entryKind,
+      targetModule: 'Cash & Banks',
+      targetRef: acc.id,
+      targetLabel: acc.name,
+      direction: input.direction,
+      qtyDelta: 0,
+      unit: 'Rs.',
+      amountDelta: Number((sign * val).toFixed(2)),
+      reason,
+      snapshotSummary: `${sign > 0 ? 'Cash/Bank Inflow (+)' : 'Cash/Bank Outflow (-)'}: ${fmtCurr(val)} in ${acc.name}`,
+      postedBy
+    });
+    return { ok: true, state: next, adjId: rec.id };
+  }
+
+  return { ok: false, error: 'Unsupported adjustment type.' };
+}
+
+export interface DeleteEntryMetaInput {
+  reason: string;
+  deletedBy?: string;
+}
+
+export function deleteProductionEntry(
+  state: ERPState,
+  batchId: string,
+  meta: DeleteEntryMetaInput
+): ActionResult<{ batchId: string; adjId: string }> {
+  const reason = String(meta.reason || '').trim() || 'Duplicate / incorrect entry removed';
+  const postedBy = String(meta.deletedBy || 'Operator').trim() || 'Operator';
+  const prod = state.productions.find(p => p.id === batchId);
+  if (!prod) {
+    return { ok: false, error: `Production batch ${batchId} not found.` };
+  }
+
+  const linkedAlloc = (state.consumableAllocations || []).find(a =>
+    (a.batchAllocations || []).some(b => b.batchId === batchId)
+  );
+  if (linkedAlloc) {
+    return {
+      ok: false,
+      error: `Batch ${batchId} is included in Consumable Allocation ${linkedAlloc.id} (${linkedAlloc.poolName}). Remove or edit ${linkedAlloc.id} first.`
+    };
+  }
+
+  const linkedPayrolls = (state.payrolls || []).filter(pay => matchesBatchRef(pay.batchRef, batchId));
+  const paidPayroll = linkedPayrolls.find(pay => pay.paymentStatus === 'Paid');
+  if (paidPayroll) {
+    return {
+      ok: false,
+      error: `Batch ${batchId} has a Paid payroll entry (${paidPayroll.id}). Delete ${paidPayroll.id} in Adjustments first, then remove this batch.`
+    };
+  }
+
+  const next = structuredClone(state);
+  const fg = next.finishedGoods.find(
+    f =>
+      f.itemCode === prod.itemCode &&
+      f.ownershipType === prod.ownershipType &&
+      f.partyName === prod.partyName
+  );
+  const qtyProduced = Number(prod.qtyProduced) || 0;
+  if (!fg || Number(fg.qty) + 0.0001 < qtyProduced) {
+    return {
+      ok: false,
+      error: `Cannot delete ${batchId}: ${fmtNum(qtyProduced)} pcs of ${prod.itemName} (${prod.ownershipType}) are no longer in Finished Goods stock (Avail: ${fmtNum(fg?.qty || 0)} pcs).`
+    };
+  }
+  fg.qty = Number(Math.max(0, Number(fg.qty) - qtyProduced).toFixed(2));
+
+  const rm =
+    next.rawMaterials.find(r => r.id === prod.rawMaterialId) ||
+    next.rawMaterials.find(
+      r =>
+        r.name === prod.rawMaterialName &&
+        r.ownershipType === prod.ownershipType &&
+        r.partyName === (prod.ownershipType === 'Party Material' ? prod.partyName : 'Internal')
+    );
+  const rawUsedKg = Number(prod.rawUsedKg) || 0;
+  if (rm) {
+    rm.qty = Number((Number(rm.qty) + rawUsedKg).toFixed(3));
+  }
+
+  // Restore legacy batch-level consumable deductions if present on older batches
+  if (Array.isArray(prod.linkedConsumablesUsed) && prod.linkedConsumablesUsed.length > 0) {
+    prod.linkedConsumablesUsed.forEach(lc => {
+      const pool =
+        (lc.poolId && next.rawMaterials.find(r => r.id === lc.poolId)) ||
+        resolveConsumableInventoryPool(next, {
+          consumableId: lc.consumableId,
+          consumableName: lc.consumableName,
+          standardId: prod.standardId
+        });
+      if (pool && Number(lc.usedQty) > 0) {
+        pool.qty = Number((Number(pool.qty) + Number(lc.usedQty)).toFixed(3));
+      }
+    });
+  } else {
+    const legacyF = Number(prod.furnaceOilUsed) || 0;
+    const legacyL = Number(prod.lubeOilUsed) || 0;
+    const legacyC = Number(prod.crucibleUsedPcs) || 0;
+    if (legacyF > 0) {
+      const p = next.rawMaterials.find(r => /furnace/i.test(r.name) && (!prod.standardId || r.standardId === prod.standardId));
+      if (p) p.qty = Number((Number(p.qty) + legacyF).toFixed(3));
+    }
+    if (legacyL > 0) {
+      const p = next.rawMaterials.find(r => /lube|lubricant/i.test(r.name) && (!prod.standardId || r.standardId === prod.standardId));
+      if (p) p.qty = Number((Number(p.qty) + legacyL).toFixed(3));
+    }
+    if (legacyC > 0) {
+      const p = next.rawMaterials.find(r => /crucible/i.test(r.name) && (!prod.standardId || r.standardId === prod.standardId));
+      if (p) p.qty = Number((Number(p.qty) + legacyC).toFixed(3));
+    }
+  }
+
+  // Remove pending wage referrals linked solely to this deleted batch
+  const removedPendingPayIds: string[] = [];
+  next.payrolls = (next.payrolls || []).filter(pay => {
+    if (pay.paymentStatus === 'Pending Approval' && pay.batchRef.trim() === batchId) {
+      removedPendingPayIds.push(pay.id);
+      return false;
+    }
+    return true;
+  });
+
+  next.productions = next.productions.filter(p => p.id !== batchId);
+
+  const rec = prependAdjustmentRecord(next, {
+    date: new Date().toISOString().slice(0, 10),
+    entryKind: 'Entry Deletion',
+    targetModule: 'Production',
+    targetRef: prod.id,
+    targetLabel: `${prod.itemName} (${fmtNum(qtyProduced)} pcs)`,
+    direction: 'Deleted / Reversed',
+    qtyDelta: Number(rawUsedKg.toFixed(3)),
+    unit: 'KG',
+    amountDelta: 0,
+    reason,
+    snapshotSummary: `Batch Date ${prod.date} · Restored +${fmtNum(rawUsedKg, 2)} kg to ${prod.rawMaterialName} · Deducted -${fmtNum(qtyProduced)} pcs FG · Operator: ${prod.operatorName}${removedPendingPayIds.length ? ` · Removed pending wage ${removedPendingPayIds.join(', ')}` : ''}`,
+    postedBy
+  });
+
+  return { ok: true, state: next, batchId: prod.id, adjId: rec.id };
+}
+
+export function deleteSaleEntry(
+  state: ERPState,
+  saleId: string,
+  meta: DeleteEntryMetaInput
+): ActionResult<{ saleId: string; adjId: string }> {
+  const reason = String(meta.reason || '').trim() || 'Duplicate / incorrect sale removed';
+  const postedBy = String(meta.deletedBy || 'Operator').trim() || 'Operator';
+  const sale = state.sales.find(s => s.id === saleId);
+  if (!sale) return { ok: false, error: `Sale ${saleId} not found.` };
+
+  const linkedAudit = (state.audits || []).find(a => a.sourceRef === saleId);
+  if (linkedAudit && linkedAudit.status !== 'Open Investigation' && Number(linkedAudit.adjustmentQtyKg) !== 0) {
+    return {
+      ok: false,
+      error: `Sale ${saleId} has a resolved Audit adjustment (${linkedAudit.id}: ${linkedAudit.adjustmentQtyKg} kg). Record a manual stock adjustment instead of deleting.`
+    };
+  }
+
+  const next = structuredClone(state);
+  const isRet = sale.entryType === 'Return';
+
+  const reverseFg = (itemCode: string, itemName: string, qty: number, unitWeightKg: number, ownType: OwnershipType, partyName: string) => {
+    let fg = next.finishedGoods.find(
+      f => f.itemCode === itemCode && f.ownershipType === ownType && f.partyName === partyName
+    );
+    if (isRet) {
+      if (!fg || Number(fg.qty) + 0.0001 < qty) {
+        return `Insufficient Finished Goods stock to reverse return of ${itemName} (${qty} pcs needed, Avail: ${fmtNum(fg?.qty || 0)} pcs).`;
+      }
+      fg.qty = Number(Math.max(0, Number(fg.qty) - qty).toFixed(2));
+    } else {
+      if (fg) {
+        fg.qty = Number((Number(fg.qty) + qty).toFixed(2));
+      } else {
+        next.finishedGoods.unshift({
+          id: nextId('FG', next.finishedGoods),
+          itemCode,
+          itemName,
+          ownershipType: ownType,
+          partyName,
+          qty,
+          unitWeightKg
+        });
+      }
+    }
+    return null;
+  };
+
+  if (sale.isAssembly && Array.isArray(sale.assemblyComponents) && sale.assemblyComponents.length > 0) {
+    const ownType = sale.ownershipType;
+    const party = ownType === 'Party Material' ? sale.customerName : 'Internal';
+    for (const c of sale.assemblyComponents) {
+      const err = reverseFg(c.itemCode, c.itemName, Number(c.qty) || 0, Number(c.unitWeightKg) || 0, ownType, party);
+      if (err) return { ok: false, error: err };
+    }
+  } else {
+    const party = sale.ownershipType === 'Party Material' ? sale.customerName : 'Internal';
+    const it = next.items.find(i => i.code === sale.itemCode);
+    const unitWt = sale.qty > 0 ? Number(sale.bookWeightKg) / Number(sale.qty) : Number(it?.unitWeightKg) || 0;
+    const err = reverseFg(sale.itemCode, sale.itemName, Number(sale.qty) || 0, unitWt, sale.ownershipType, party);
+    if (err) return { ok: false, error: err };
+  }
+
+  next.audits = (next.audits || []).filter(a => a.sourceRef !== saleId);
+  next.sales = next.sales.filter(s => s.id !== saleId);
+
+  const rec = prependAdjustmentRecord(next, {
+    date: new Date().toISOString().slice(0, 10),
+    entryKind: 'Entry Deletion',
+    targetModule: 'Sales',
+    targetRef: sale.id,
+    targetLabel: `${sale.customerName} — ${sale.itemName}`,
+    direction: 'Deleted / Reversed',
+    qtyDelta: Number((isRet ? -sale.qty : sale.qty).toFixed(2)),
+    unit: 'Pcs',
+    amountDelta: Number((-(Number(sale.totalAmount) || 0)).toFixed(2)),
+    reason,
+    snapshotSummary: `${sale.date} · ${sale.entryType} (${sale.saleMode}) · ${fmtNum(sale.qty)} pcs · ${fmtCurr(sale.totalAmount)}`,
+    postedBy
+  });
+
+  return { ok: true, state: next, saleId: sale.id, adjId: rec.id };
+}
+
+export function deletePurchaseEntry(
+  state: ERPState,
+  purchaseId: string,
+  meta: DeleteEntryMetaInput
+): ActionResult<{ purchaseId: string; adjId: string }> {
+  const reason = String(meta.reason || '').trim() || 'Duplicate / incorrect purchase removed';
+  const postedBy = String(meta.deletedBy || 'Operator').trim() || 'Operator';
+  const pur = state.purchases.find(p => p.id === purchaseId);
+  if (!pur) return { ok: false, error: `Purchase ${purchaseId} not found.` };
+
+  const next = structuredClone(state);
+  const purParty = pur.ownershipType === 'Party Material' ? pur.vendorOrParty : 'Internal';
+  const rm =
+    (pur.rawMaterialId && next.rawMaterials.find(r => r.id === pur.rawMaterialId)) ||
+    next.rawMaterials.find(
+      r =>
+        r.name === pur.materialName &&
+        r.unit === pur.unit &&
+        r.ownershipType === pur.ownershipType &&
+        r.partyName === purParty
+    );
+
+  const qty = Number(pur.qty) || 0;
+  if (rm) {
+    if (Number(rm.qty) + 0.0001 < qty) {
+      return {
+        ok: false,
+        error: `Cannot delete ${purchaseId}: ${fmtNum(qty, 2)} ${pur.unit} is no longer available in ${rm.name} (Avail: ${fmtNum(rm.qty, 2)} ${rm.unit}).`
+      };
+    }
+    rm.qty = Number(Math.max(0, Number(rm.qty) - qty).toFixed(3));
+  }
+
+  next.purchases = next.purchases.filter(p => p.id !== purchaseId);
+
+  const rec = prependAdjustmentRecord(next, {
+    date: new Date().toISOString().slice(0, 10),
+    entryKind: 'Entry Deletion',
+    targetModule: 'Purchases',
+    targetRef: pur.id,
+    targetLabel: `${pur.vendorOrParty} — ${pur.materialName}`,
+    direction: 'Deleted / Reversed',
+    qtyDelta: Number((-qty).toFixed(3)),
+    unit: pur.unit,
+    amountDelta: Number((-(Number(pur.totalAmount) || 0)).toFixed(2)),
+    reason,
+    snapshotSummary: `${pur.date} · ${pur.ownershipType} · ${fmtNum(qty, 2)} ${pur.unit} · ${fmtCurr(pur.totalAmount)}`,
+    postedBy
+  });
+
+  return { ok: true, state: next, purchaseId: pur.id, adjId: rec.id };
+}
+
+export function deleteExpenseEntry(
+  state: ERPState,
+  expenseId: string,
+  meta: DeleteEntryMetaInput
+): ActionResult<{ expenseId: string; adjId: string }> {
+  const reason = String(meta.reason || '').trim() || 'Duplicate / incorrect expense removed';
+  const postedBy = String(meta.deletedBy || 'Operator').trim() || 'Operator';
+  const exp = state.expenses.find(e => e.id === expenseId);
+  if (!exp) return { ok: false, error: `Expense ${expenseId} not found.` };
+
+  const next = structuredClone(state);
+  next.expenses = next.expenses.filter(e => e.id !== expenseId);
+  const rec = prependAdjustmentRecord(next, {
+    date: new Date().toISOString().slice(0, 10),
+    entryKind: 'Entry Deletion',
+    targetModule: 'Expenses',
+    targetRef: exp.id,
+    targetLabel: `${exp.category} — ${exp.description}`,
+    direction: 'Deleted / Reversed',
+    qtyDelta: 0,
+    unit: 'Rs.',
+    amountDelta: Number((-(Number(exp.amount) || 0)).toFixed(2)),
+    reason,
+    snapshotSummary: `${exp.date} · ${exp.allocationType} · ${fmtCurr(exp.amount)}`,
+    postedBy
+  });
+  return { ok: true, state: next, expenseId: exp.id, adjId: rec.id };
+}
+
+export function deletePayrollEntry(
+  state: ERPState,
+  payId: string,
+  meta: DeleteEntryMetaInput
+): ActionResult<{ payId: string; adjId: string }> {
+  const reason = String(meta.reason || '').trim() || 'Duplicate / incorrect payroll removed';
+  const postedBy = String(meta.deletedBy || 'Operator').trim() || 'Operator';
+  const pay = state.payrolls.find(p => p.id === payId);
+  if (!pay) return { ok: false, error: `Payroll entry ${payId} not found.` };
+
+  const next = structuredClone(state);
+  if (pay.paymentStatus === 'Paid' && Number(pay.advanceDeduction) > 0) {
+    const emp = next.employees.find(e => e.id === pay.employeeId || e.name === pay.employeeName);
+    if (emp) {
+      emp.loanBalance = Number(((Number(emp.loanBalance) || 0) + Number(pay.advanceDeduction)).toFixed(2));
+    }
+  }
+  next.payrolls = next.payrolls.filter(p => p.id !== payId);
+
+  const rec = prependAdjustmentRecord(next, {
+    date: new Date().toISOString().slice(0, 10),
+    entryKind: 'Entry Deletion',
+    targetModule: 'Payroll',
+    targetRef: pay.id,
+    targetLabel: `${pay.employeeName} (${pay.paymentStatus})`,
+    direction: 'Deleted / Reversed',
+    qtyDelta: 0,
+    unit: 'Rs.',
+    amountDelta: Number((-(Number(pay.netPayable) || 0)).toFixed(2)),
+    reason,
+    snapshotSummary: `${pay.date} · ${pay.wageType} · Gross ${fmtCurr(pay.grossWages)} · Loan Ded ${fmtCurr(pay.advanceDeduction)} · Net ${fmtCurr(pay.netPayable)}${pay.batchRef ? ` · Batches: ${pay.batchRef}` : ''}`,
+    postedBy
+  });
+  return { ok: true, state: next, payId: pay.id, adjId: rec.id };
+}
+
+export function deleteReceiptEntry(
+  state: ERPState,
+  receiptId: string,
+  meta: DeleteEntryMetaInput
+): ActionResult<{ receiptId: string; adjId: string }> {
+  const reason = String(meta.reason || '').trim() || 'Duplicate / incorrect receipt removed';
+  const postedBy = String(meta.deletedBy || 'Operator').trim() || 'Operator';
+  const rct = state.receipts.find(r => r.id === receiptId);
+  if (!rct) return { ok: false, error: `Receipt ${receiptId} not found.` };
+
+  const next = structuredClone(state);
+  next.receipts = next.receipts.filter(r => r.id !== receiptId);
+  const rec = prependAdjustmentRecord(next, {
+    date: new Date().toISOString().slice(0, 10),
+    entryKind: 'Entry Deletion',
+    targetModule: 'Receipts',
+    targetRef: rct.id,
+    targetLabel: rct.customerName,
+    direction: 'Deleted / Reversed',
+    qtyDelta: 0,
+    unit: 'Rs.',
+    amountDelta: Number((-(Number(rct.amount) || 0)).toFixed(2)),
+    reason,
+    snapshotSummary: `${rct.date} · ${rct.mode} · ${fmtCurr(rct.amount)}`,
+    postedBy
+  });
+  return { ok: true, state: next, receiptId: rct.id, adjId: rec.id };
+}
+
+export function deletePaymentEntry(
+  state: ERPState,
+  paymentId: string,
+  meta: DeleteEntryMetaInput
+): ActionResult<{ paymentId: string; adjId: string }> {
+  const reason = String(meta.reason || '').trim() || 'Duplicate / incorrect payment removed';
+  const postedBy = String(meta.deletedBy || 'Operator').trim() || 'Operator';
+  const pmt = state.payments.find(p => p.id === paymentId);
+  if (!pmt) return { ok: false, error: `Payment ${paymentId} not found.` };
+
+  const next = structuredClone(state);
+  next.payments = next.payments.filter(p => p.id !== paymentId);
+  const rec = prependAdjustmentRecord(next, {
+    date: new Date().toISOString().slice(0, 10),
+    entryKind: 'Entry Deletion',
+    targetModule: 'Payments',
+    targetRef: pmt.id,
+    targetLabel: pmt.vendorName,
+    direction: 'Deleted / Reversed',
+    qtyDelta: 0,
+    unit: 'Rs.',
+    amountDelta: Number((-(Number(pmt.amount) || 0)).toFixed(2)),
+    reason,
+    snapshotSummary: `${pmt.date} · ${pmt.mode} · ${fmtCurr(pmt.amount)}`,
+    postedBy
+  });
+  return { ok: true, state: next, paymentId: pmt.id, adjId: rec.id };
+}
+
+export function deleteConsumableAllocationWithLog(
+  state: ERPState,
+  allocId: string,
+  meta: DeleteEntryMetaInput
+): ActionResult<{ allocId: string; adjId: string; restoredQty: number }> {
+  const existing = (state.consumableAllocations || []).find(a => a.id === allocId);
+  if (!existing) return { ok: false, error: `Consumable allocation ${allocId} not found.` };
+
+  const res = deleteConsumableAllocation(state, allocId);
+  if (!res.ok) return res;
+
+  const reason = String(meta.reason || '').trim() || 'Duplicate / incorrect allocation removed';
+  const postedBy = String(meta.deletedBy || 'Operator').trim() || 'Operator';
+  const next = structuredClone(res.state);
+  const rec = prependAdjustmentRecord(next, {
+    date: new Date().toISOString().slice(0, 10),
+    entryKind: 'Entry Deletion',
+    targetModule: 'Consumable Allocation',
+    targetRef: existing.id,
+    targetLabel: `${existing.poolName} (${fmtNum(existing.qtyConsumed, 2)} ${existing.unit})`,
+    direction: 'Deleted / Reversed',
+    qtyDelta: Number((existing.qtyConsumed || 0).toFixed(3)),
+    unit: existing.unit,
+    amountDelta: Number((-(Number(existing.totalCost) || 0)).toFixed(2)),
+    reason,
+    snapshotSummary: `${existing.entryDate} · Period ${existing.periodFrom} → ${existing.periodTo} · Restored +${fmtNum(res.restoredQty, 2)} ${res.unit}`,
+    postedBy
+  });
+  return { ok: true, state: next, allocId: existing.id, adjId: rec.id, restoredQty: res.restoredQty };
+}
+

@@ -14,7 +14,7 @@ import {
   Sliders,
   TrendingUp
 } from 'lucide-react';
-import { computeFinancials } from '../engine';
+import { computeFinancials, groupPendingPayrollsByOperator } from '../engine';
 import type { ConfigSubTab, ERPState, RawMaterialPool, RouteId } from '../types';
 import { fmtCurr, fmtNum, isSystemBlank } from '../utils';
 
@@ -122,6 +122,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ state, onNavigate,
 
   const openAudits = state.audits.filter(a => a.status === 'Open Investigation');
   const pendingPayrolls = state.payrolls.filter(p => p.paymentStatus === 'Pending Approval');
+  const pendingPayrollGroups = useMemo(() => groupPendingPayrollsByOperator(state), [state]);
   const pendingConsumptionFlags = (state.consumptionFlags || []).filter(f => f.status === 'Pending');
   const blankWorkspace = isSystemBlank(state);
 
@@ -146,6 +147,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ state, onNavigate,
       ...state.receipts.map(x => x.date),
       ...state.payments.map(x => x.date),
       ...state.productions.map(x => x.date),
+      ...(state.consumableAllocations || []).map(x => x.entryDate || x.periodTo),
       ...(state.reconciliations || []).map(x => x.date)
     ]);
     const dates = Array.from(dateSet).filter(Boolean).sort();
@@ -214,6 +216,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ state, onNavigate,
         );
       }, 0);
 
+      const dayAllocatedConsumables = (state.consumableAllocations || [])
+        .filter(a => (a.entryDate || a.periodTo) === d)
+        .reduce((sum, a) => sum + (Number(a.totalCost) || 0), 0);
+
       const dayRecVariance = (state.reconciliations || [])
         .filter(r => r.date === d)
         .reduce((sum, r) => sum + (-Number(r.varianceQty) || 0) * (Number(r.rate) || 0), 0);
@@ -244,7 +250,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ state, onNavigate,
         .filter(pmt => pmt.date === d)
         .reduce((sum, pmt) => sum + (Number(pmt.amount) || 0), 0);
 
-      const dayMatCons = dayOwnMetal + dayConsumables + dayRecVariance;
+      const dayMatCons = dayOwnMetal + dayConsumables + dayAllocatedConsumables + dayRecVariance;
       const dayCogs = dayMatCons + dayLaborGross + dayFactoryOh;
 
       revenue += dayRev;
@@ -828,8 +834,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ state, onNavigate,
               <BellRing className="w-4 h-4" />
             </span>
             <span>
-              <strong>{pendingPayrolls.length} Pending Production Wage(s)</strong> referred from posted Production
-              batches for Payroll review &amp; posting.
+              <strong>
+                {pendingPayrollGroups.length} Collective Operator Payable{pendingPayrollGroups.length === 1 ? '' : 's'}
+              </strong>{' '}
+              ({pendingPayrolls.length} Production Batch{pendingPayrolls.length === 1 ? '' : 'es'}) awaiting review &amp; loan deduction in Payroll.
             </span>
           </div>
           <button

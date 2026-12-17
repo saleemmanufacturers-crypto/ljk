@@ -4,8 +4,10 @@ import type { ERPState } from '../erp/types.ts';
 import { db } from './index.ts';
 import {
   erpAccounts,
+  erpAdjustments,
   erpAssets,
   erpAudits,
+  erpConsumableAllocations,
   erpConsumptionFlags,
   erpCustomers,
   erpEmployees,
@@ -148,6 +150,7 @@ export async function loadUserERPState(
       rawMaterialsRows,
       finishedGoodsRows,
       productionsRows,
+      consumableAllocationsRows,
       unitCostsRows,
       purchasesRows,
       salesRows,
@@ -160,6 +163,7 @@ export async function loadUserERPState(
       payrollsRows,
       receiptsRows,
       paymentsRows,
+      adjustmentsRows,
     ] = await Promise.all([
       db.select().from(erpMaterials).where(eq(erpMaterials.userId, user.id)).orderBy(asc(erpMaterials.id)),
       db.select().from(erpStandards).where(eq(erpStandards.userId, user.id)).orderBy(asc(erpStandards.id)),
@@ -174,6 +178,7 @@ export async function loadUserERPState(
       db.select().from(erpRawMaterials).where(eq(erpRawMaterials.userId, user.id)).orderBy(asc(erpRawMaterials.id)),
       db.select().from(erpFinishedGoods).where(eq(erpFinishedGoods.userId, user.id)).orderBy(asc(erpFinishedGoods.id)),
       db.select().from(erpProductions).where(eq(erpProductions.userId, user.id)).orderBy(asc(erpProductions.id)),
+      db.select().from(erpConsumableAllocations).where(eq(erpConsumableAllocations.userId, user.id)).orderBy(asc(erpConsumableAllocations.id)),
       db.select().from(erpUnitCosts).where(eq(erpUnitCosts.userId, user.id)).orderBy(asc(erpUnitCosts.id)),
       db.select().from(erpPurchases).where(eq(erpPurchases.userId, user.id)).orderBy(asc(erpPurchases.id)),
       db.select().from(erpSales).where(eq(erpSales.userId, user.id)).orderBy(asc(erpSales.id)),
@@ -186,6 +191,7 @@ export async function loadUserERPState(
       db.select().from(erpPayrolls).where(eq(erpPayrolls.userId, user.id)).orderBy(asc(erpPayrolls.id)),
       db.select().from(erpReceipts).where(eq(erpReceipts.userId, user.id)).orderBy(asc(erpReceipts.id)),
       db.select().from(erpPayments).where(eq(erpPayments.userId, user.id)).orderBy(asc(erpPayments.id)),
+      db.select().from(erpAdjustments).where(eq(erpAdjustments.userId, user.id)).orderBy(asc(erpAdjustments.id)),
     ]);
 
     const parseJsonArray = <T>(raw: string | null | undefined): T[] | undefined => {
@@ -361,6 +367,30 @@ export async function loadUserERPState(
         ),
         machine: r.machine,
         operatorName: r.operatorName,
+        notes: r.notes,
+      })),
+      consumableAllocations: consumableAllocationsRows.map(r => ({
+        id: r.recordId,
+        entryDate: r.entryDate,
+        periodFrom: r.periodFrom,
+        periodTo: r.periodTo,
+        poolId: r.poolId,
+        poolName: r.poolName,
+        materialId: r.materialId || undefined,
+        unit: r.unit,
+        qtyConsumed: r.qtyConsumed,
+        unitRate: r.unitRate,
+        totalCost: r.totalCost,
+        standardIdFilter: r.standardIdFilter,
+        allocationBasis: r.allocationBasis as ERPState['consumableAllocations'][number]['allocationBasis'],
+        totalBasisWeightKg: r.totalBasisWeightKg,
+        actualRatePerKg: r.actualRatePerKg,
+        stdTargetPerKg: r.stdTargetPerKg ?? undefined,
+        efficiencyVariancePct: r.efficiencyVariancePct ?? undefined,
+        batchAllocations:
+          parseJsonArray<ERPState['consumableAllocations'][number]['batchAllocations'][number]>(
+            r.batchAllocationsJson
+          ) || [],
         notes: r.notes,
       })),
       unitCosts: unitCostsRows.map(r => ({
@@ -557,6 +587,22 @@ export async function loadUserERPState(
         mode: r.mode,
         reference: r.reference,
         notes: r.notes,
+      })),
+      adjustments: adjustmentsRows.map(r => ({
+        id: r.recordId,
+        date: r.date,
+        timestamp: r.timestamp,
+        entryKind: r.entryKind as ERPState['adjustments'][number]['entryKind'],
+        targetModule: r.targetModule,
+        targetRef: r.targetRef,
+        targetLabel: r.targetLabel,
+        direction: r.direction as ERPState['adjustments'][number]['direction'],
+        qtyDelta: r.qtyDelta,
+        unit: r.unit,
+        amountDelta: r.amountDelta,
+        reason: r.reason,
+        snapshotSummary: r.snapshotSummary,
+        postedBy: r.postedBy,
       })),
     };
 
@@ -906,6 +952,37 @@ export async function saveUserERPState(
 
       await replaceCollection(
         tx,
+        erpConsumableAllocations,
+        user.id,
+        clean.consumableAllocations.map(a => ({
+          userId: user.id,
+          recordId: String(a.id || ''),
+          entryDate: String(a.entryDate || ''),
+          periodFrom: String(a.periodFrom || ''),
+          periodTo: String(a.periodTo || ''),
+          poolId: String(a.poolId || ''),
+          poolName: String(a.poolName || ''),
+          materialId: a.materialId || null,
+          unit: String(a.unit || 'Ltr'),
+          qtyConsumed: toFiniteNumber(a.qtyConsumed),
+          unitRate: toFiniteNumber(a.unitRate),
+          totalCost: toFiniteNumber(a.totalCost),
+          standardIdFilter: String(a.standardIdFilter || 'All'),
+          allocationBasis: String(a.allocationBasis || 'Finished Weight (kg)'),
+          totalBasisWeightKg: toFiniteNumber(a.totalBasisWeightKg),
+          actualRatePerKg: toFiniteNumber(a.actualRatePerKg),
+          stdTargetPerKg: toNullableFiniteNumber(a.stdTargetPerKg),
+          efficiencyVariancePct: toNullableFiniteNumber(a.efficiencyVariancePct),
+          batchAllocationsJson:
+            Array.isArray(a.batchAllocations) && a.batchAllocations.length > 0
+              ? JSON.stringify(a.batchAllocations)
+              : null,
+          notes: String(a.notes || ''),
+        })),
+      );
+
+      await replaceCollection(
+        tx,
         erpUnitCosts,
         user.id,
         clean.unitCosts.map(u => ({
@@ -1180,6 +1257,29 @@ export async function saveUserERPState(
           mode: String(p.mode || ''),
           reference: String(p.reference || ''),
           notes: String(p.notes || ''),
+        })),
+      );
+
+      await replaceCollection(
+        tx,
+        erpAdjustments,
+        user.id,
+        clean.adjustments.map(a => ({
+          userId: user.id,
+          recordId: String(a.id || ''),
+          date: String(a.date || ''),
+          timestamp: String(a.timestamp || ''),
+          entryKind: String(a.entryKind || ''),
+          targetModule: String(a.targetModule || ''),
+          targetRef: String(a.targetRef || ''),
+          targetLabel: String(a.targetLabel || ''),
+          direction: String(a.direction || ''),
+          qtyDelta: toFiniteNumber(a.qtyDelta),
+          unit: String(a.unit || ''),
+          amountDelta: toFiniteNumber(a.amountDelta),
+          reason: String(a.reason || ''),
+          snapshotSummary: String(a.snapshotSummary || ''),
+          postedBy: String(a.postedBy || ''),
         })),
       );
       });

@@ -12,6 +12,19 @@ export function fmtCurr(n: unknown): string {
   return 'Rs. ' + fmtNum(n, 0);
 }
 
+export function fmtExactNum(n: unknown, maxDecimals = 6): string {
+  const val = Number(n);
+  if (!Number.isFinite(val)) return '0';
+  return val.toLocaleString('en-US', {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: maxDecimals
+  });
+}
+
+export function fmtRate(n: unknown): string {
+  return 'Rs. ' + fmtExactNum(n, 6);
+}
+
 export function nextId(prefix: string, list: Array<Record<string, any>>, field = 'id'): string {
   const nums = (list || []).map(x => {
     const m = String(x[field] || '').match(/(\d+)$/);
